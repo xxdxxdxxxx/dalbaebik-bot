@@ -26,7 +26,7 @@ def _submit(runtime) -> None:
             LOG.warning("Discord roster refresh skipped: bot loop is not running")
             return
         future = asyncio.run_coroutine_threadsafe(
-            runtime.upsert_status_messages(None, force=True, parts=("online", "grenades")),
+            runtime.upsert_status_messages(None, force=False, parts=("online", "grenades")),
             loop,
         )
         future.add_done_callback(_done)

@@ -1,5 +1,6 @@
 # secrets
 .env
+.admin_secret
 
 # runtime data
 players.json

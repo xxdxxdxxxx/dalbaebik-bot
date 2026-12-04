@@ -394,6 +394,59 @@ class SendRouteTests(Base):
     def test_get_is_not_allowed_on_write_routes(self):
         self.assertEqual(self.get(f"/chats/{DID1}/send").status_code, 405)
         self.assertEqual(self.get(f"/chats/{DID1}/sync").status_code, 405)
+        self.assertEqual(self.get("/chats/settings/pings").status_code, 405)
+        self.assertEqual(self.get(f"/chats/{DID1}/ping").status_code, 405)
+
+
+class PingToggleTests(Base):
+    def setUp(self):
+        super().setUp()
+        self.add_player("Alpha", 1, 1, did=DID1)
+        self.add_player("Champ", 99, 1, did=DID2)
+
+    def test_global_ping_toggle_persists_and_updates_page_and_version(self):
+        self.assertTrue(chats.is_global_ping_enabled(self.db))
+        html = self.get("/chats").get_data(as_text=True)
+        self.present("<b id='ch-pings-state'>вкл</b>", html)
+        self.assertRegex(html, r"<input type='checkbox' id='ch-pings'[^>]*checked>")
+        v0 = self.get("/chats/version").get_json()["v"]
+
+        r = self.post("/chats/settings/pings", enabled="0")
+        self.assertEqual((r.status_code, r.get_json()), (200, {"ok": True, "enabled": False}))
+        self.assertFalse(chats.is_global_ping_enabled(self.db))
+        v1 = self.get("/chats/version").get_json()["v"]
+        self.assertNotEqual(v0, v1)
+        html_off = self.get("/chats").get_data(as_text=True)
+        self.present("<b id='ch-pings-state'>выкл</b>", html_off)
+        self.present("id='ch-list' class='pings-off'", html_off)
+
+        r2 = self.post("/chats/settings/pings", enabled="1")
+        self.assertEqual((r2.status_code, r2.get_json()), (200, {"ok": True, "enabled": True}))
+        self.assertTrue(chats.is_global_ping_enabled(self.db))
+        self.assertEqual(self.post("/chats/settings/pings", enabled="maybe").status_code, 400)
+
+    def test_user_ping_toggle_works_for_squad_players_and_hides_for_subs(self):
+        html = self.get("/chats").get_data(as_text=True)
+        self.present(f"data-url='/chats/{DID1}/ping'", html)
+        self.absent(f"data-url='/chats/{DID2}/ping'", html)
+        self.present("id='ch-user-ping'", self.get(f"/chats/{DID1}").get_data(as_text=True))
+        self.absent("id='ch-user-ping'", self.get(f"/chats/{DID2}").get_data(as_text=True))
+
+        r = self.post(f"/chats/{DID1}/ping", enabled="0")
+        self.assertEqual((r.status_code, r.get_json()), (200, {"ok": True, "enabled": False}))
+        self.assertFalse(chats.is_user_ping_enabled(self.db, DID1))
+        self.assertEqual(chats.muted_ping_discord_ids(self.db), {DID1})
+
+        html_muted = self.get("/chats").get_data(as_text=True)
+        self.present("Без пинга: <b>1</b>", html_muted)
+        self.present("class='ch-ping off'", html_muted)
+        chat_muted = self.get(f"/chats/{DID1}").get_data(as_text=True)
+        self.assertNotRegex(chat_muted, r"id='ch-user-ping'[^>]*checked")
+
+        r2 = self.post(f"/chats/{DID1}/ping", enabled="1")
+        self.assertEqual((r2.status_code, r2.get_json()), (200, {"ok": True, "enabled": True}))
+        self.assertEqual(chats.muted_ping_discord_ids(self.db), set())
+        self.assertEqual(self.post(f"/chats/{STRANGER}/ping", enabled="0").status_code, 404)
 
 
 # ===================================================================== Discord-хуки

@@ -1925,10 +1925,15 @@ async def upsert_status_messages(
         mid = mids.get(key)
         if mid:
             try:
-                msg = await channel.fetch_message(int(mid))
+                target_id = int(mid)
+                msg = (channel.get_partial_message(target_id)
+                       if hasattr(channel, "get_partial_message")
+                       else await channel.fetch_message(target_id))
                 await msg.edit(embed=embed)
-                return int(mid)
-            except (discord.NotFound, discord.Forbidden, discord.HTTPException, TypeError, ValueError):
+                return target_id
+            except discord.NotFound:
+                pass
+            except (TypeError, ValueError):
                 pass
         msg = await channel.send(embed=embed)
         return msg.id
@@ -2236,20 +2241,18 @@ if VOICE_RECV_AVAILABLE:
                 started = _dave_diag["not_ready_since"] or now
                 if now - started < 15.0 and _dave_diag["not_ready"] < 50:
                     level = "debug"
-            elif (
-                error is not None
-                and type(error).__name__ == "DecryptionFailed"
-                and str(error) == "UnencryptedWhenPassthroughDisabled"
-            ):
+            elif error is not None and "UnencryptedWhenPassthroughDisabled" in str(error):
                 attempts = _dave_diag["decrypt_ok"] + _dave_diag["decrypt_fail"]
                 if (
-                    _dave_diag["decrypt_ok"] >= 100
-                    and _dave_diag["decode_ok"] >= 100
-                    and _dave_diag["consecutive_decrypt_fail"] == 1
-                    and _dave_diag["decrypt_fail"] / max(1, attempts) <= 0.01
+                    _dave_diag["consecutive_decrypt_fail"] <= 5
+                    or (_dave_diag["decrypt_ok"] >= 50 and _dave_diag["decrypt_fail"] / max(1, attempts) <= 0.05)
                 ):
                     level = "debug"
             log(f"voice_scan DAVE {reason}: {_dave_session_details(session, user_id)} {counters}{err}", level)
+
+        def _is_dave_encrypted_frame(raw: bytes) -> bool:
+            """Пакеты DAVE заканчиваются двухбайтным маркером 0xFAFA."""
+            return len(raw) >= 4 and raw[-2:] == b"\xfa\xfa"
 
         def _dave_decrypt_inplace(self, packet):
             if _davey is None or not packet or not getattr(packet, "decrypted_data", None):
@@ -2261,6 +2264,11 @@ if VOICE_RECV_AVAILABLE:
                 return None, user_id, "no_session"
             if getattr(state, "dave_protocol_version", 0) == 0:
                 return session, user_id, "protocol_disabled"
+            raw_bytes = bytes(packet.decrypted_data)
+            # 3-байтный Opus-пакет тишины (0xF8FFFE) Discord шлёт незашифрованным даже при can_passthrough=False.
+            if raw_bytes == VOICE_SCAN_OPUS_SILENCE:
+                _dave_diag_increment("passthrough")
+                return session, user_id, "opus_silence"
             if not getattr(session, "ready", False):
                 with _dave_diag_lock:
                     _dave_diag["not_ready"] += 1
@@ -2277,7 +2285,7 @@ if VOICE_RECV_AVAILABLE:
                 if session.can_passthrough(int(user_id)):
                     _dave_diag_increment("passthrough")
                 packet.decrypted_data = session.decrypt(
-                    int(user_id), _davey.MediaType.audio, bytes(packet.decrypted_data)
+                    int(user_id), _davey.MediaType.audio, raw_bytes
                 )
                 with _dave_diag_lock:
                     _dave_diag["decrypt_ok"] += 1
@@ -2288,6 +2296,8 @@ if VOICE_RECV_AVAILABLE:
                     _dave_diag["decrypt_fail"] += 1
                     _dave_diag["consecutive_decrypt_fail"] += 1
                 _dave_diag_log(session, user_id, "decrypt_failed", e)
+                if "UnencryptedWhenPassthroughDisabled" in str(e) and not _is_dave_encrypted_frame(raw_bytes):
+                    return session, user_id, "unencrypted_passthrough"
                 return session, user_id, "decrypt_failed"
 
         def _dave_aware_process_packet(self, packet):
@@ -2296,6 +2306,11 @@ if VOICE_RECV_AVAILABLE:
                 session, user_id, decrypt_result = self._dave_decrypt_inplace(packet)
             except Exception as e:
                 log(f"voice_scan DAVE guard failed: {type(e).__name__}: {e}", "warn")
+            # Не передаём нерасшифрованный DAVE-шифротекст в libopus, чтобы не ломать состояние декодера.
+            if decrypt_result in {"not_ready", "unknown_sender", "decrypt_failed"}:
+                raw_after = bytes(getattr(packet, "decrypted_data", b"") or b"")
+                if decrypt_result == "decrypt_failed" or _is_dave_encrypted_frame(raw_after):
+                    return _voice_recv_opus.VoiceData(packet, self._get_cached_member(), pcm=b"")
             try:
                 result = _orig_process_packet(self, packet)
                 _dave_diag_increment("decode_ok")
@@ -3664,21 +3679,61 @@ async def dm_never_came_players(
     ЛС тем, у кого came=False с начала сессии.
     Текст (из txt или fixed_text), затем пинг.
     Один раз за сессию (absent_dm_sent), если force_resend=False.
+    Учитывает глобальный и по-игроковый переключатель пингов в «Чатах».
     """
+    def _load_dm_ping_prefs() -> tuple[bool, set[str]]:
+        try:
+            from tools import chats as _chats_mod
+            return (
+                _chats_mod.is_global_ping_enabled(PLAYER_DB_PATH),
+                _chats_mod.muted_ping_discord_ids(PLAYER_DB_PATH),
+            )
+        except Exception as exc:
+            log(f"настройки пингов чатов недоступны: {exc}", "warn")
+            return True, set()
+
+    global_enabled, muted_ids = await asyncio.to_thread(_load_dm_ping_prefs)
+
     async with db_lock:
         data = load_db()
         players = data.get("players") or {}
+        if not global_enabled:
+            never_came_total = 0
+            skip_subs = 0
+            for p in players.values():
+                if p.get("came"):
+                    continue
+                if is_subs_player(p):
+                    skip_subs += 1
+                else:
+                    never_came_total += 1
+            return {
+                "ok": 0,
+                "fail": 0,
+                "skip_already": 0,
+                "skip_subs": skip_subs,
+                "skip_muted": 0,
+                "global_disabled": True,
+                "targets": 0,
+                "fail_lines": [],
+                "never_came_total": never_came_total,
+            }
+
         sent_list = [str(x) for x in (data.get("absent_dm_sent") or [])]
         sent_set = set(sent_list)
 
         targets: list[tuple[str, dict[str, Any]]] = []
         skip_subs = 0
+        skip_muted = 0
         for did_str, p in players.items():
             if p.get("came"):
                 continue
             # Чемпионы (замены) — не пишем в ЛС перед КВ
             if is_subs_player(p):
                 skip_subs += 1
+                continue
+            if str(did_str) in muted_ids:
+                skip_muted += 1
                 continue
             if not force_resend and did_str in sent_set:
                 continue
@@ -3746,7 +3801,13 @@ async def dm_never_came_players(
         players = data.get("players") or {}
         sent_set = set(str(x) for x in (data.get("absent_dm_sent") or []))
         for did_str, p in players.items():
-            if not p.get("came") and did_str in sent_set and did_str not in newly_sent:
+            if (
+                not p.get("came")
+                and not is_subs_player(p)
+                and str(did_str) not in muted_ids
+                and did_str in sent_set
+                and did_str not in newly_sent
+            ):
                 if not force_resend:
                     skip_already += 1
 
@@ -3755,6 +3816,8 @@ async def dm_never_came_players(
         "fail": fail,
         "skip_already": skip_already,
         "skip_subs": skip_subs,
+        "skip_muted": skip_muted,
+        "global_disabled": False,
         "targets": len(targets),
         "fail_lines": fail_lines,
         "never_came_total": sum(
@@ -3798,15 +3861,22 @@ async def cmd_ls_send(
         fixed_text=text,
     )
 
+    disabled_banner = (
+        "🔕 **Пинги в ЛС на явку выключены** в разделе «Чаты» админ-панели.\n\n"
+        if result.get("global_disabled")
+        else ""
+    )
     report = (
+        f"{disabled_banner}"
         f"Не было в войсе (без замен): **{result['never_came_total']}**\n"
         f"К отправке сейчас: **{result['targets']}**\n"
         f"✅ Доставлено: **{result['ok']}**\n"
         f"⏭ Уже писали (сессия): **{result['skip_already']}**\n"
+        f"🔕 Выключены в «Чатах»: **{result.get('skip_muted', 0)}**\n"
         f"🛡 Пропуск Чемпионы/замены: **{result.get('skip_subs', 0)}**\n"
         f"❌ Не удалось: **{result['fail']}**\n\n"
         f"_Формат: текст → пинг. Один раз за сессию (если не force)._\n"
-        f"_Чемпионы (замены) не получают ЛС._"
+        f"_Чемпионы (замены) и выключенные в «Чатах» не получают ЛС._"
     )
     if result["fail_lines"]:
         chunk = "\n".join(result["fail_lines"][:15])
@@ -4882,11 +4952,19 @@ async def schedule_loop():
             await refresh_voice_presence()
             guild = bot.get_guild(get_guild_id()) if get_guild_id() else None
             result = await dm_never_came_players(guild, force_resend=False)
-            log(
-                f"ЛС неявившимся · ok {result['ok']} · fail {result['fail']}"
-                f" · skip замены {result.get('skip_subs', 0)}",
-                "kv",
-            )
+            if result.get("global_disabled"):
+                log("ЛС неявившимся пропущены · пинги на явку выключены в «Чатах»", "kv")
+            else:
+                muted_tail = (
+                    f" · skip чаты {result['skip_muted']}"
+                    if result.get("skip_muted")
+                    else ""
+                )
+                log(
+                    f"ЛС неявившимся · ok {result['ok']} · fail {result['fail']}"
+                    f" · skip замены {result.get('skip_subs', 0)}{muted_tail}",
+                    "kv",
+                )
 
         # Этапы грен (без фейк-догона I/II — API не знает прошлое)
         today = today_msk_str()

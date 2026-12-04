@@ -161,6 +161,46 @@ class StatusMessagesTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(1, canonical.max_active)
         self.assertEqual(0, runtime.channel.sent)
 
+    async def test_skips_redundant_background_edits_and_uses_partial_message(self):
+        canonical = Message(10, status_messages.TITLES["grenades"])
+        channel = Channel([canonical])
+        partial_calls = 0
+
+        def get_partial_message(mid):
+            nonlocal partial_calls
+            partial_calls += 1
+            for m in channel.messages:
+                if m.id == mid:
+                    return m
+            raise NotFound()
+
+        channel.get_partial_message = get_partial_message
+        runtime = Runtime(channel, grenade_id=10)
+        body = {"v": "initial"}
+        runtime.format_grenades_embed = lambda _data: types.SimpleNamespace(
+            title=status_messages.TITLES["grenades"],
+            to_dict=lambda: {"title": status_messages.TITLES["grenades"], "description": body["v"]},
+        )
+        status_messages.install(runtime)
+
+        # Первая инициализация проверяет историю и сохраняет отпечаток
+        await runtime.upsert_status_messages(force=True, parts=("grenades",))
+        self.assertEqual(1, canonical.edits)
+
+        # Повторный фоновый апдейт с тем же содержимым — 0 запросов к Discord
+        runtime._last_embed_edit_mono = 0.0
+        await runtime.upsert_status_messages(force=False, parts=("grenades",))
+        self.assertEqual(1, canonical.edits)
+        self.assertEqual(0, partial_calls)
+
+        # Содержимое поменялось — редактируется через partial message без fetch_message
+        body["v"] = "updated"
+        channel.fetch_error = AssertionError("fetch_message should not be called once verified")
+        runtime._last_embed_edit_mono = 0.0
+        await runtime.upsert_status_messages(force=False, parts=("grenades",))
+        self.assertEqual(2, canonical.edits)
+        self.assertEqual(1, partial_calls)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -161,6 +161,8 @@ td.gavg.partial::after{content:"*";color:var(--dim)}
 .day-edit input[type=number],.day-edit input[type=text]{width:58px;height:28px;min-height:28px;padding:0 7px;border:1px solid transparent;border-bottom-color:var(--line2);border-radius:var(--r-sm);background:transparent;color:var(--text);font:inherit;text-align:right}
 .day-edit input[name^="v"]{width:74px}
 .day-edit input[name$="_s"]{width:72px}
+.day-edit input.tab-nick{width:148px;max-width:100%;text-align:left;font-weight:550}
+.day-edit details td.nick{max-width:none}
 .day-edit input:hover{background:var(--panel);border-color:var(--line2)}
 .day-edit input:focus{background:var(--panel);border-color:var(--blue);outline:2px solid var(--blue);outline-offset:-1px}
 .day-edit button.danger{min-height:28px;width:28px;padding:0}

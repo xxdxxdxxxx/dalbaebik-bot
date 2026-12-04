@@ -1567,7 +1567,8 @@ def day(date: str):
         rows = "".join(
             "<tr>"
             f"<td class='dim'>{r['place'] or ''}</td>"
-            f"<td class='nick'>{esc(r['nick'])}"
+            f"<td class='nick'><input type='text' class='tab-nick' name='t{r['row_id']}_n' "
+            f"value='{esc(r['nick'])}' aria-label='Ник на табе'>"
             + (f" <span class='dim'>({esc(r['canonical_nick'])})</span>"
                if r["canonical_nick"] and r["canonical_nick"] != r["nick"] else "")
             + "</td>"
@@ -1580,7 +1581,8 @@ def day(date: str):
             for r in s["players"])
         scan_tables.append(head + rows)
     tabs_details = (
-        "<details" + (" open" if len(scans) == 1 else "") + f" data-bind-url='{url_for('day_bind', date=date)}' "
+        "<details" + (" open" if len(scans) == 1 or request.args.get("tabs") else "")
+        + f" data-bind-url='{url_for('day_bind', date=date)}' "
         f"data-players-url='{url_for('day_players', date=date)}'>"
         f"<summary>Исходные табы ({len(scans)}) · найдено {scan_player_count - unmatched_count}/{scan_player_count}"
         + (f" · не найдено {unmatched_count}" if unmatched_count else " · все ники найдены")
@@ -1711,6 +1713,7 @@ document.addEventListener('click',e=>{const th=e.target.closest('#day-table th.s
 (function(){var f=document.querySelector('form.day-edit');if(!f)return;var dirty=false;
 f.addEventListener('input',function(){dirty=true});
 f.addEventListener('submit',function(){dirty=false});f.addEventListener('reset',function(){dirty=false});
+f.addEventListener('keydown',function(e){if(e.key==='Enter'&&e.target.tagName==='INPUT'){e.preventDefault();var b=f.querySelector('button.save');if(b)f.requestSubmit(b)}});
 window.addEventListener('beforeunload',function(e){if(dirty){e.preventDefault();e.returnValue=''}});
 document.addEventListener('keydown',function(e){if((e.ctrlKey||e.metaKey)&&'sSыЫ'.indexOf(e.key)>-1&&e.key.length===1){e.preventDefault();var b=f.querySelector('button.save');if(b)f.requestSubmit(b)}});
 })();
@@ -2000,19 +2003,42 @@ def day_save(date: str):
             con.execute("COMMIT")
             return redirect(url_for("day", date=date, deleted=1, mode=mode), code=303)
 
-        # правка табов
+        # правка табов (ник и У/С/П/СЧЁТ)
+        tab_edited = False
         for key, value in form.items():
             if not key.startswith("t") or "_" not in key:
                 continue
             row_id_str, field = key[1:].rsplit("_", 1)
+            if not row_id_str.isdigit():
+                continue
+            row_id = int(row_id_str)
+            if field == "n":
+                new_nick = player_store._display_nick(value)
+                if not new_nick:
+                    continue
+                cur = one(con, """SELECT sp.id, sp.nick, s.guild_id
+                                  FROM scan_players sp JOIN scans s ON s.id=sp.scan_id
+                                  WHERE sp.id=? AND s.match_date=?""", (row_id, date))
+                if cur is None or new_nick == cur["nick"]:
+                    continue
+                new_pid = player_store.resolve_player_id_in_connection(con, new_nick, cur["guild_id"])
+                con.execute("UPDATE scan_players SET nick=?, player_id=? WHERE id=?",
+                            (new_nick, new_pid, row_id))
+                tab_edited = True
+                continue
             if field not in {"k", "d", "a", "s"}:
                 continue
             num = _to_int(value)
             if num is None or num < 0:
                 continue
             column = {"k": "kills", "d": "deaths", "a": "assists", "s": "score"}[field]
-            con.execute(f"UPDATE scan_players SET {column}=? WHERE id=?",
-                        (num, int(row_id_str)))
+            cur_num = one(con, f"""SELECT sp.{column} val FROM scan_players sp
+                                   JOIN scans s ON s.id=sp.scan_id
+                                   WHERE sp.id=? AND s.match_date=?""", (row_id, date))
+            if cur_num is None or cur_num["val"] == num:
+                continue
+            con.execute(f"UPDATE scan_players SET {column}=? WHERE id=?", (num, row_id))
+            tab_edited = True
 
         # правка гранат и войса
         if report:
@@ -2082,7 +2108,8 @@ def day_save(date: str):
                 con.execute("""UPDATE kv_daily_players SET total_grenades=?
                                WHERE report_id=? AND row_no=?""", (total, rid, row_no))
         con.execute("COMMIT")
-    return redirect(url_for("day", date=date, saved=1, mode=mode), code=303)
+    extra = {"tabs": 1} if tab_edited else {}
+    return redirect(url_for("day", date=date, saved=1, mode=mode, **extra), code=303)
 
 
 def main() -> None:

@@ -7,7 +7,8 @@
 * страница «Чаты» — все игроки по отрядам; у кого есть переписка, видно последнее сообщение и число
   непрочитанных; клик открывает переписку;
 * в переписке можно написать игроку от имени бота — сообщение уходит ему в личку и попадает в историю;
-* кнопка «Загрузить историю из Discord» подтягивает старые сообщения, написанные до включения чатов.
+* кнопка «Загрузить историю из Discord» подтягивает старые сообщения, написанные до включения чатов;
+* переключатели «Пинги в ЛС на явку» позволяют выключать напоминания о явке целиком или для отдельных игроков.
 
 Принимать ЛС боту не нужны дополнительные права: ``Intents.default()`` уже включает ``dm_messages``,
 а содержимое личных сообщений Discord отдаёт всегда.
@@ -122,6 +123,11 @@ def _schema(con: sqlite3.Connection) -> None:
             updated_at TEXT NOT NULL);
         CREATE INDEX IF NOT EXISTS idx_dm_chat ON dm_messages(discord_id, created_at);
         CREATE INDEX IF NOT EXISTS idx_dm_channel ON dm_messages(channel_id);
+        -- Настройки рассылки пингов в ЛС на явку: scope='global' или scope='user:<discord_id>'.
+        CREATE TABLE IF NOT EXISTS dm_ping_settings(
+            scope TEXT NOT NULL PRIMARY KEY,
+            enabled INTEGER NOT NULL CHECK(enabled IN (0,1)),
+            updated_at TEXT NOT NULL);
     """)
 
 
@@ -220,7 +226,59 @@ def _chat_version(con: sqlite3.Connection, discord_id: str) -> str:
 def _list_version(con: sqlite3.Connection) -> str:
     row = con.execute("SELECT COUNT(*),COALESCE(MAX(updated_at),''),"
                       "COALESCE(SUM(CASE WHEN direction='in' AND seen=0 THEN 1 ELSE 0 END),0) FROM dm_messages").fetchone()
-    return f"{row[0]}-{_digits(row[1])}-{row[2]}"
+    pings = con.execute("SELECT COUNT(*),COALESCE(MAX(updated_at),''),COALESCE(SUM(enabled),0) FROM dm_ping_settings").fetchone()
+    return f"{row[0]}-{_digits(row[1])}-{row[2]}-{pings[0]}-{_digits(pings[1])}-{pings[2]}"
+
+
+def _ping_state(con: sqlite3.Connection) -> tuple[bool, set[str]]:
+    row = con.execute("SELECT enabled FROM dm_ping_settings WHERE scope='global'").fetchone()
+    global_on = bool(row[0]) if row is not None else True
+    muted = {str(r[0])[5:] for r in con.execute(
+        "SELECT scope FROM dm_ping_settings WHERE scope LIKE 'user:%' AND enabled=0")}
+    return global_on, muted
+
+
+def is_global_ping_enabled(db_path: Any) -> bool:
+    """Включена ли общая рассылка напоминаний в ЛС на явку (по умолчанию — да)."""
+    with closing(_connect(db_path)) as con:
+        row = con.execute("SELECT enabled FROM dm_ping_settings WHERE scope='global'").fetchone()
+    return bool(row[0]) if row is not None else True
+
+
+def set_global_ping_enabled(db_path: Any, enabled: bool) -> bool:
+    val = 1 if enabled else 0
+    now = _utc_iso()
+    with closing(_connect(db_path)) as con:
+        con.execute(
+            """INSERT INTO dm_ping_settings(scope,enabled,updated_at) VALUES('global',?,?)
+               ON CONFLICT(scope) DO UPDATE SET enabled=excluded.enabled, updated_at=excluded.updated_at""",
+            (val, now))
+    return bool(val)
+
+
+def is_user_ping_enabled(db_path: Any, discord_id: Any) -> bool:
+    """Присылать ли конкретному игроку пинг в ЛС на явку (по умолчанию — да)."""
+    with closing(_connect(db_path)) as con:
+        row = con.execute("SELECT enabled FROM dm_ping_settings WHERE scope=?", (f"user:{discord_id}",)).fetchone()
+    return bool(row[0]) if row is not None else True
+
+
+def set_user_ping_enabled(db_path: Any, discord_id: Any, enabled: bool) -> bool:
+    val = 1 if enabled else 0
+    now = _utc_iso()
+    with closing(_connect(db_path)) as con:
+        con.execute(
+            """INSERT INTO dm_ping_settings(scope,enabled,updated_at) VALUES(?,?,?)
+               ON CONFLICT(scope) DO UPDATE SET enabled=excluded.enabled, updated_at=excluded.updated_at""",
+            (f"user:{discord_id}", val, now))
+    return bool(val)
+
+
+def muted_ping_discord_ids(db_path: Any) -> set[str]:
+    """Discord ID игроков, для которых выключены пинги в ЛС на явку."""
+    with closing(_connect(db_path)) as con:
+        return {str(r[0])[5:] for r in con.execute(
+            "SELECT scope FROM dm_ping_settings WHERE scope LIKE 'user:%' AND enabled=0")}
 
 
 # ------------------------------------------------------------------ данные --
@@ -283,6 +341,15 @@ CSS = r"""
 .ch-ghead{padding:9px 14px;font-size:12px;font-weight:700;letter-spacing:.04em;text-transform:uppercase;color:var(--dim);background:var(--soft);border-bottom:1px solid var(--line)}
 .ch-row{display:flex;align-items:center;gap:12px;padding:10px 14px;border-bottom:1px solid var(--line);color:inherit}
 .ch-row:last-child{border-bottom:0}
+.ch-item{display:flex;align-items:stretch;border-bottom:1px solid var(--line)}
+.ch-item:last-child{border-bottom:0}
+.ch-item>.ch-row{flex:1;min-width:0;border-bottom:0}
+.ch-ping{flex:none;width:40px;min-height:0;padding:0;border:0;border-left:1px solid var(--line);border-radius:0;background:transparent;color:var(--dim)}
+.ch-ping:hover{background:var(--soft);color:var(--text)}
+.ch-ping.off{color:var(--red);background:var(--red2)}
+.ch-ping.off:hover{background:var(--red2);color:var(--red)}
+.pings-off .ch-ping{opacity:.45}
+.ch-pings-toggle{margin-left:auto}
 a.ch-row:hover{background:var(--soft);color:inherit}
 .ch-row.off{color:var(--dim)}
 .ch-row .nick{flex:none;width:200px;font-weight:650;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -314,18 +381,19 @@ a.ch-row:hover{background:var(--soft);color:inherit}
 .ch-count{font-size:11px;color:var(--dim)}
 .ch-count.over{color:var(--red);font-weight:700}
 .ch-hint{padding:0 14px 10px;font-size:12px;color:var(--dim);background:var(--panel)}
-@media(max-width:700px){.ch-row .nick{width:110px}.ch-msg{max-width:92%}}
+@media(max-width:700px){.ch-row .nick{width:110px}.ch-msg{max-width:92%}.ch-pings-toggle{margin-left:0}}
 """
 
 LIST_JS = r"""<script>
 (function(){
 var cur=__VER__, VURL=__VURL__;
-var flt=document.getElementById('ch-flt'), only=document.getElementById('ch-only');
+var flt=document.getElementById('ch-flt'), only=document.getElementById('ch-only'), pings=document.getElementById('ch-pings');
+function jsonOf(r){return r.json().catch(function(){return {}}).then(function(j){return {ok:r.ok,j:j}})}
 function apply(){var q=flt?(flt.value||'').toLowerCase().trim():'',o=only&&only.checked;
-  document.querySelectorAll('.ch-row').forEach(function(r){
+  document.querySelectorAll('.ch-item,.ch-group>.ch-row').forEach(function(r){
     var ok=(r.getAttribute('data-q')||'').indexOf(q)>-1&&(!o||r.getAttribute('data-has')==='1');r.style.display=ok?'':'none'});
   document.querySelectorAll('.ch-group').forEach(function(g){
-    var n=0;g.querySelectorAll('.ch-row').forEach(function(r){if(r.style.display!=='none')n++});g.style.display=n?'':'none'})}
+    var n=0;g.querySelectorAll('.ch-item,.ch-group>.ch-row').forEach(function(r){if(r.style.display!=='none')n++});g.style.display=n?'':'none'})}
 if(flt){try{flt.value=sessionStorage.getItem('chats-flt')||''}catch(e){}
   flt.addEventListener('input',function(){try{sessionStorage.setItem('chats-flt',flt.value)}catch(e){}apply()})}
 if(only){try{only.checked=sessionStorage.getItem('chats-only')==='1'}catch(e){}
@@ -335,7 +403,28 @@ function refresh(){
   return fetch(location.href,{credentials:'same-origin',cache:'no-store'}).then(function(r){return r.ok?r.text():null}).then(function(t){
     if(!t)return;var doc=new DOMParser().parseFromString(t,'text/html');
     ['ch-head','ch-list'].forEach(function(id){var n=doc.getElementById(id),o=document.getElementById(id);if(n&&o)o.innerHTML=n.innerHTML});
-    var l=document.getElementById('ch-list');if(l&&l.getAttribute('data-ver'))cur=l.getAttribute('data-ver');apply()}).catch(function(){})}
+    var dp=doc.getElementById('ch-pings'),dl=doc.getElementById('ch-list'),ol=document.getElementById('ch-list');
+    if(dp&&pings&&!pings.disabled)pings.checked=dp.checked;
+    if(dl&&ol){ol.classList.toggle('pings-off',dl.classList.contains('pings-off'));if(dl.getAttribute('data-ver'))cur=dl.getAttribute('data-ver')}
+    apply()}).catch(function(){})}
+if(pings)pings.addEventListener('change',function(){
+  var want=pings.checked;pings.disabled=true;
+  var fd=new FormData();fd.append('enabled',want?'1':'0');
+  fetch(pings.getAttribute('data-url'),{method:'POST',credentials:'same-origin',headers:{'Accept':'application/json'},body:fd})
+    .then(jsonOf).then(function(x){if(!x.ok||!x.j.ok)throw new Error((x.j&&x.j.error)||'Ошибка сохранения');
+      pings.checked=!!x.j.enabled;var ol=document.getElementById('ch-list');if(ol)ol.classList.toggle('pings-off',!x.j.enabled);
+      window.toast(x.j.enabled?'Пинги в ЛС на явку включены':'Пинги в ЛС на явку выключены');return refresh()})
+    .catch(function(err){pings.checked=!want;window.toast(err.message||'Ошибка сохранения','err')})
+    .then(function(){pings.disabled=false})});
+document.addEventListener('click',function(e){
+  var btn=e.target&&e.target.closest?e.target.closest('.ch-ping'):null;if(!btn||btn.disabled)return;
+  e.preventDefault();var want=btn.getAttribute('data-on')!=='1';btn.disabled=true;
+  var fd=new FormData();fd.append('enabled',want?'1':'0');
+  fetch(btn.getAttribute('data-url'),{method:'POST',credentials:'same-origin',headers:{'Accept':'application/json'},body:fd})
+    .then(jsonOf).then(function(x){if(!x.ok||!x.j.ok)throw new Error((x.j&&x.j.error)||'Ошибка сохранения');
+      window.toast(x.j.enabled?'Пинги на явку для игрока включены':'Пинги на явку для игрока выключены');return refresh()})
+    .catch(function(err){window.toast(err.message||'Ошибка сохранения','err')})
+    .then(function(){btn.disabled=false})});
 function poll(){if(document.hidden)return;
   fetch(VURL,{credentials:'same-origin',cache:'no-store'}).then(function(r){return r.ok?r.json():null})
   .then(function(j){if(j&&j.v&&j.v!==cur)refresh()}).catch(function(){})}
@@ -381,6 +470,15 @@ if(syncBtn)syncBtn.addEventListener('click',function(){
       window.toast(x.j.added?('Добавлено сообщений: '+x.j.added):'Новых сообщений в Discord нет');return poll(true)})
     .catch(function(err){window.toast(err.message||'Ошибка','err')})
     .then(function(){syncBtn.disabled=false})});
+var uping=document.getElementById('ch-user-ping');
+if(uping)uping.addEventListener('change',function(){
+  var want=uping.checked;uping.disabled=true;
+  var fd=new FormData();fd.append('enabled',want?'1':'0');
+  fetch(uping.getAttribute('data-url'),{method:'POST',credentials:'same-origin',headers:{'Accept':'application/json'},body:fd})
+    .then(jsonOf).then(function(x){if(!x.ok||!x.j.ok)throw new Error((x.j&&x.j.error)||'Ошибка сохранения');
+      uping.checked=!!x.j.enabled;window.toast(x.j.enabled?'Пинги на явку для игрока включены':'Пинги на явку для игрока выключены')})
+    .catch(function(err){uping.checked=!want;window.toast(err.message||'Ошибка сохранения','err')})
+    .then(function(){uping.disabled=false})});
 })();
 </script>"""
 
@@ -399,7 +497,7 @@ def _preview(last: dict[str, Any] | None) -> str:
     return ("Бот: " if last.get("direction") == "out" else "") + text
 
 
-def _row_html(admin: Any, entry: dict[str, Any], stats: dict[str, dict[str, Any]]) -> str:
+def _row_html(admin: Any, entry: dict[str, Any], stats: dict[str, dict[str, Any]], muted: set[str]) -> str:
     esc = admin.esc
     did = entry.get("did")
     nick = entry["nick"]
@@ -415,9 +513,20 @@ def _row_html(admin: Any, entry: dict[str, Any], stats: dict[str, dict[str, Any]
     when = _fmt_when(last["created_at"]) if last else ""
     text = esc(_preview(last)) if last else "Переписки пока нет"
     cls = "ch-row" + (" unread" if unread else "")
-    return (f"<a class='{cls}' href='{url_for('chat_view', did=did)}' data-q='{esc(query)}' data-has='{1 if st['n'] else 0}'>"
+    has = 1 if st["n"] else 0
+    link = (f"<a class='{cls}' href='{url_for('chat_view', did=did)}' data-q='{esc(query)}' data-has='{has}'>"
             f"<span class='nick'>{esc(nick)}{extra}</span><span class='last'>{text}</span>"
             f"<span class='when'>{esc(when)}</span>{badge}</a>")
+    if entry.get("squad") not in range(1, 7):
+        return link
+    is_muted = str(did) in muted
+    tip = ("Пинги в ЛС на явку выключены — нажмите, чтобы включить"
+           if is_muted else "Пинги в ЛС на явку включены — нажмите, чтобы выключить")
+    btn = (f"<button type='button' class='ch-ping{' off' if is_muted else ''}' "
+           f"data-url='{url_for('chat_user_ping', did=did)}' data-on='{0 if is_muted else 1}' "
+           f"title='{tip}' aria-label='Пинги в ЛС на явку: {esc(nick)}' "
+           f"aria-pressed='{'false' if is_muted else 'true'}'>{admin.icon('bell-off' if is_muted else 'bell')}</button>")
+    return f"<div class='ch-item' data-q='{esc(query)}' data-has='{has}'>{link}{btn}</div>"
 
 
 def _render_list(admin: Any) -> str:
@@ -426,6 +535,7 @@ def _render_list(admin: Any) -> str:
         roster = _roster_rows(admin, con)
         stats = _stats(con)
         version = _list_version(con)
+        global_on, muted = _ping_state(con)
         bound = {r["did"]: r for r in admin.q(con, "SELECT d.discord_id AS did, p.canonical_nick AS nick, "
                                               "d.discord_name AS dname, d.discord_username AS uname "
                                               "FROM discord_bindings d JOIN players p ON p.id=d.player_id")}
@@ -448,7 +558,7 @@ def _render_list(admin: Any) -> str:
 
     sections = []
     for squad in sorted(groups, key=lambda s: 7 if s == 99 else s):
-        rows = "".join(_row_html(admin, e, stats) for e in groups[squad])
+        rows = "".join(_row_html(admin, e, stats, muted) for e in groups[squad])
         sections.append(f"<section class='panel ch-group'><div class='ch-ghead'>{esc(admin.squad_label(squad))}</div>{rows}</section>")
 
     others = []
@@ -460,11 +570,13 @@ def _render_list(admin: Any) -> str:
         others.append({"nick": nick, "did": did, "dname": info and info["dname"], "uname": info and info["uname"]})
     others.sort(key=lambda e: (stats[e["did"]]["last"] or {}).get("created_at", ""), reverse=True)
     if others:
-        rows = "".join(_row_html(admin, e, stats) for e in others)
+        rows = "".join(_row_html(admin, e, stats, muted) for e in others)
         sections.append(f"<section class='panel ch-group'><div class='ch-ghead'>Вне отрядов</div>{rows}</section>")
 
     dialogs = sum(1 for st in stats.values() if st["n"])
     unread = sum(int(st["unread"]) for st in stats.values())
+    muted_roster = len(muted & {str(r["did"]) for r in roster if r.get("did") and r.get("squad") in range(1, 7)})
+    muted_chip = f"<span class='chip'>Без пинга: <b>{muted_roster}</b></span>" if muted_roster else ""
     if not sections:
         sections.append("<div class='hintbox'>В отрядах пока никого нет. Игроков можно добавить на странице «Отряды».</div>")
     if stats == {}:
@@ -475,11 +587,16 @@ def _render_list(admin: Any) -> str:
     head = ("<div id='ch-head'><div class='pagehead'><div><h1>Чаты</h1>"
             "<div class='subtitle'>Личные сообщения бота с игроками</div></div></div>"
             f"<div class='chips'><span class='chip'>Диалогов: <b>{dialogs}</b></span>"
-            f"<span class='chip'>Непрочитано: <b>{unread}</b></span></div></div>")
+            f"<span class='chip'>Непрочитано: <b>{unread}</b></span>"
+            f"<span class='chip'>Пинги на явку: <b id='ch-pings-state'>{'вкл' if global_on else 'выкл'}</b></span>"
+            f"{muted_chip}</div></div>")
     toolbar = ("<div class='toolbar'><label class='search'>" + admin.icon("search")
                + "<input id='ch-flt' type='search' placeholder='Поиск по нику…' aria-label='Поиск игрока'></label>"
-               "<label class='toggle'><input type='checkbox' id='ch-only'> Только с перепиской</label></div>")
-    body = (head + toolbar + f"<div id='ch-list' data-ver='{esc(version)}'>" + "".join(sections) + "</div>"
+               "<label class='toggle'><input type='checkbox' id='ch-only'> Только с перепиской</label>"
+               f"<label class='toggle ch-pings-toggle' title='Автоматические напоминания и пинги в ЛС неявившимся на КВ (19:50 чт–сб, 18:45 вс и /ls_send)'>"
+               f"<input type='checkbox' id='ch-pings' data-url='{url_for('chats_pings')}'{' checked' if global_on else ''}> Пинги в ЛС на явку</label></div>")
+    list_cls = "" if global_on else " class='pings-off'"
+    body = (head + toolbar + f"<div id='ch-list'{list_cls} data-ver='{esc(version)}'>" + "".join(sections) + "</div>"
             + LIST_JS.replace("__VER__", json.dumps(version)).replace("__VURL__", json.dumps(url_for("chats_version"))))
     return admin.render("Чаты", body)
 
@@ -572,6 +689,7 @@ def _render_chat(admin: Any, did: str, limit: int) -> str:
         _mark_seen(con, did)                 # открыли переписку — всё входящее прочитано
         rows, total = _load_messages(con, did, limit)
         version = _chat_version(con, did)
+        global_on, muted = _ping_state(con)
     can_send = _STATE["bridge"] is not None
 
     title = esc(who["nick"])
@@ -582,10 +700,17 @@ def _render_chat(admin: Any, did: str, limit: int) -> str:
     if handle:
         sub.append(f"@{handle}" if who.get("uname") else handle)
     sub.append(f"ID {did}")
+    ping_ctl = ""
+    if who.get("squad") in range(1, 7):
+        user_on = str(did) not in muted
+        note = "" if global_on else " (сейчас общие пинги выключены)"
+        ping_ctl = (f"<label class='toggle' title='Присылать этому игроку пинг в ЛС, если не зашёл в войс на явку{note}'>"
+                    f"<input type='checkbox' id='ch-user-ping' data-url='{url_for('chat_user_ping', did=did)}'"
+                    f"{' checked' if user_on else ''}> Пинги на явку</label>")
     sync = (f"<button type='button' id='ch-sync'{'' if can_send else ' disabled'} "
             f"title='Подтянуть из Discord последние {SYNC_LIMIT} сообщений'>{admin.icon('refresh')} Загрузить историю из Discord</button>")
     head = (f"<div class='pagehead'><div><h1>{title}</h1><div class='subtitle'>{esc(' · '.join(sub))}</div></div>"
-            f"<div class='actions'><a class='button' href='{url_for('chats')}'>{admin.icon('arrow-left')} Все чаты</a>{sync}</div></div>")
+            f"<div class='actions'>{ping_ctl}<a class='button' href='{url_for('chats')}'>{admin.icon('arrow-left')} Все чаты</a>{sync}</div></div>")
     placeholder = "Сообщение игроку…" if can_send else "Бот не запущен — отправка недоступна"
     composer = (f"<form id='ch-form' class='ch-composer' action='{url_for('chat_send', did=did)}' method='post'>"
                 f"<textarea id='ch-text' name='text' rows='1' placeholder='{esc(placeholder)}' aria-label='Сообщение игроку'"
@@ -610,6 +735,12 @@ def install(admin: Any) -> None:
     admin.app._chats_installed = True
     admin.add_css(CSS)
     admin.ICON_PATHS.setdefault("send", "<path d='M22 2L11 13'/><path d='M22 2l-7 20-4-9-9-4z'/>")
+    admin.ICON_PATHS.setdefault("bell", "<path d='M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9'/><path d='M13.73 21a2 2 0 0 1-3.46 0'/>")
+    admin.ICON_PATHS.setdefault(
+        "bell-off",
+        "<path d='M13.73 21a2 2 0 0 1-3.46 0'/><path d='M18.63 13A17.89 17.89 0 0 1 18 8'/>"
+        "<path d='M6.26 6.26A5.86 5.86 0 0 0 6 8c0 7-3 9-3 9h14'/><path d='M18 8a6 6 0 0 0-9.33-5'/><path d='M2 2l20 20'/>",
+    )
     admin.register_nav("Чаты", "chats", order=60, prefixes=("/chats",), super_only=True)
     admin.register_super_only("/chats")     # и страницы, и /feed, /send, /sync — только для мега-админа
 
@@ -642,6 +773,35 @@ def install(admin: Any) -> None:
 
     def fail(message: str, status: int):
         return jsonify(ok=False, error=message), status
+
+    def _form_enabled() -> bool | None:
+        raw = (request.form.get("enabled") or "").strip().lower()
+        if raw in ("1", "true", "on", "yes"):
+            return True
+        if raw in ("0", "false", "off", "no"):
+            return False
+        return None
+
+    @admin.app.post("/chats/settings/pings")
+    def chats_pings():
+        enabled = _form_enabled()
+        if enabled is None:
+            return fail("Укажите enabled=1 или enabled=0", 400)
+        saved = set_global_ping_enabled(admin.DB_PATH, enabled)
+        return jsonify(ok=True, enabled=saved)
+
+    @admin.app.post("/chats/<did>/ping")
+    def chat_user_ping(did: str):
+        did = _valid_id(did)
+        enabled = _form_enabled()
+        if enabled is None:
+            return fail("Укажите enabled=1 или enabled=0", 400)
+        with closing(_connect(admin.DB_PATH)) as con:
+            allowed = _can_message(con, did)
+        if not allowed:
+            return fail("Этот пользователь не привязан ни к одному игроку", 404)
+        saved = set_user_ping_enabled(admin.DB_PATH, did, enabled)
+        return jsonify(ok=True, enabled=saved)
 
     @admin.app.post("/chats/<did>/send")
     def chat_send(did: str):

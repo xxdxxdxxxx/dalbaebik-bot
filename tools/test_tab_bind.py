@@ -150,7 +150,8 @@ class TabBindTests(unittest.TestCase):
         self.assertIn("Chibrick", main)
         self.assertEqual(skipped, "")                              # из «Не в табе» он ушёл
         self.assertIn("<span class='chip'>Гранат: 50</span>", main)   # 30 + 20
-        self.assertIn("Houfuku <span class='dim'>(Chibrick)</span>", main)   # на табе остался ник как на скрине
+        self.assertIn(f"name='t{self.rows['s1']['Houfuku']}_n' value='Houfuku'", main)   # на табе остался ник как на скрине
+        self.assertIn("<span class='dim'>(Chibrick)</span>", main)
         self.assertIn("все ники найдены", main)                    # в «Исходных табах» не осталось «не найден»
         self.assertNotIn("class='match bad'", main)
 
@@ -248,6 +249,79 @@ class TabBindTests(unittest.TestCase):
             {"id": self.pid["Chibrick"], "nick": "Chibrick", "group": "Отряд 1"},
             {"id": self.pid["Delta"], "nick": "Delta", "group": "Не в составе"},
         ])
+
+    # ── прямая правка ника в строке таба (как если бы OCR распознал новый ник) ──
+    def test_editing_tab_nick_resolves_player_like_ocr_only_on_edited_row(self):
+        s1_houfuku = self.rows["s1"]["Houfuku"]
+        s2_houfuku = self.rows["s2"]["houfuku"]
+        r = self.client.post(
+            f"/day/{DAY}/save",
+            data={"mode": "total", f"t{s1_houfuku}_n": "Chibrick"},
+            base_url=self.local,
+        )
+        self.assertEqual(r.status_code, 303)
+        self.assertIn("tabs=1", r.headers["Location"])
+        with closing(player_store.connect(self.db)) as con:
+            row1 = con.execute("SELECT nick, player_id FROM scan_players WHERE id=?", (s1_houfuku,)).fetchone()
+            row2 = con.execute("SELECT nick, player_id FROM scan_players WHERE id=?", (s2_houfuku,)).fetchone()
+        self.assertEqual((row1["nick"], row1["player_id"]), ("Chibrick", self.pid["Chibrick"]))
+        self.assertEqual((row2["nick"], row2["player_id"]), ("houfuku", None))   # второй таб не тронут
+
+        after = self.get(r.headers["Location"]).get_data(as_text=True)
+        main, _, skipped = after.partition("<details class='skipped'>")
+        self.assertIn("Игроков: 2", main)
+        self.assertIn("Chibrick", main)
+        self.assertEqual(skipped, "")
+        self.assertIn("<details open ", main)
+
+    def test_editing_tab_nick_supports_fuzzy_alias_and_unknown_nick(self):
+        player_store.add_alias(self.db, "Delta", "SosewAlt")
+        s1_alpha = self.rows["s1"]["Alpha"]
+        s1_houfuku = self.rows["s1"]["Houfuku"]
+        # 1) смена Alpha -> алиас другого игрока (или с 1 опечаткой Chibrik -> Chibrick)
+        self.client.post(
+            f"/day/{DAY}/save",
+            data={
+                "mode": "total",
+                f"t{s1_alpha}_n": "sosewalt",     # алиас Delta (без учёта регистра)
+                f"t{s1_houfuku}_n": "Chibrik",    # опечатка в 1 символ → fuzzy на Chibrick
+            },
+            base_url=self.local,
+        )
+        self.assertEqual(self.owner(s1_alpha), self.pid["Delta"])
+        self.assertEqual(self.owner(s1_houfuku), self.pid["Chibrick"])
+
+        # 2) смена на неизвестный ник сбрасывает привязку в None («не найден»), как у OCR
+        self.client.post(
+            f"/day/{DAY}/save",
+            data={"mode": "total", f"t{s1_alpha}_n": "CompletelyUnknownNick"},
+            base_url=self.local,
+        )
+        self.assertIsNone(self.owner(s1_alpha))
+
+    def test_saving_unchanged_or_blank_tab_nick_preserves_manual_binding_and_blocks_other_days(self):
+        self.bind(self.rows["s1"]["Houfuku"], self.pid["Chibrick"])
+        s1_houfuku = self.rows["s1"]["Houfuku"]
+        other_row = self.rows["other"]["Houfuku"]
+        r = self.client.post(
+            f"/day/{DAY}/save",
+            data={
+                "mode": "total",
+                f"t{s1_houfuku}_n": "Houfuku",     # не меняли — ручная привязка к Chibrick сохраняется
+                f"t{other_row}_n": "Alpha",        # чужой день — игнорируется
+            },
+            base_url=self.local,
+        )
+        self.assertNotIn("tabs=1", r.headers["Location"])
+        self.assertEqual(self.owner(s1_houfuku), self.pid["Chibrick"])
+        self.assertIsNone(self.owner(other_row))
+
+        # пустая строка не затирает ник
+        self.client.post(f"/day/{DAY}/save", data={"mode": "total", f"t{s1_houfuku}_n": "   "}, base_url=self.local)
+        with closing(player_store.connect(self.db)) as con:
+            nick = con.execute("SELECT nick FROM scan_players WHERE id=?", (s1_houfuku,)).fetchone()[0]
+        self.assertEqual(nick, "Houfuku")
+        self.assertEqual(self.owner(s1_houfuku), self.pid["Chibrick"])
 
 
 if __name__ == "__main__":

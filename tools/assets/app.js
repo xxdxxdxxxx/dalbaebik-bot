@@ -90,7 +90,7 @@
   /* ── баннеры: убрать служебные параметры из адреса и скрыть сами ── */
   try {
     var url = new URL(location.href), cut = false;
-    ['saved', 'deleted', 'restored', 'relinked', 'unrelinked', 'skipped', 'archived', 'bindfail'].forEach(function (k) {
+    ['saved', 'deleted', 'restored', 'relinked', 'unrelinked', 'skipped', 'archived', 'bindfail', 'tabs'].forEach(function (k) {
       if (url.searchParams.has(k)) { url.searchParams.delete(k); cut = true; }
     });
     if (cut && window.history && history.replaceState) history.replaceState(null, '', url.pathname + url.search + url.hash);
