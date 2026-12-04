@@ -364,6 +364,36 @@ def _fuzzy_limit(normalized_nick: str) -> int:
     return 2
 
 
+_OCR_HOMOGLYPHS = str.maketrans({
+    "а": "a", "в": "b", "е": "e", "к": "k", "м": "m", "н": "h",
+    "о": "o", "р": "p", "с": "c", "т": "t", "у": "y", "х": "x",
+    "ё": "e", "й": "u", "з": "3",
+    "l": "i", "1": "i", "|": "i", "0": "o",
+})
+
+
+def _ocr_skeleton(value: str) -> str:
+    return _norm(value).translate(_OCR_HOMOGLYPHS)
+
+
+def same_character_nick(left: str, right: str) -> bool:
+    """True, если два ника — один и тот же персонаж STALCRAFT (с поправкой на регистр и опечатки OCR),
+    а не другой аккаунт / твинк."""
+    a, b = _norm(left), _norm(right)
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    limit = max(_fuzzy_limit(a), _fuzzy_limit(b))
+    if limit and damerau_levenshtein(a, b) <= limit:
+        return True
+    sa, sb = _ocr_skeleton(a), _ocr_skeleton(b)
+    if sa == sb:
+        return True
+    skel_limit = 3 if min(len(sa), len(sb)) >= 10 else limit
+    return bool(skel_limit and damerau_levenshtein(sa, sb) <= skel_limit)
+
+
 class PlayerMatch(NamedTuple):
     player_id: int | None
     method: str
@@ -601,13 +631,8 @@ def not_archived(column: str) -> str:
 # Их строки в базе остаются нетронутыми (это и есть «архив»): удалили/поправили таб, добавили
 # игроку алиас — и он сразу возвращается. Дни без таба считаются как раньше, по всему отчёту.
 # ---------------------------------------------------------------------------
-def tab_roster_by_day(con: sqlite3.Connection, match_date: str | None = None) -> dict[str, set[int]]:
-    """match_date → id игроков, найденных на табах этого дня (по одному дню, если дата задана).
-
-    Строки таба без привязки (player_id IS NULL) сверяются по нику так же, как на странице дня
-    в админ-панели. Дни, где ни один ник таба не опознан, в результат не попадают: такой «пустой»
-    таб не должен скрывать весь состав.
-    """
+def tab_nicks_by_day(con: sqlite3.Connection, match_date: str | None = None) -> dict[str, dict[int, list[str]]]:
+    """match_date → {player_id: [ник на табе, ...]} для всех опознанных строк табов."""
     sql = """SELECT s.match_date AS day, sp.player_id AS pid, sp.nick AS nick
              FROM scan_players sp JOIN scans s ON s.id=sp.scan_id
              WHERE s.match_date IS NOT NULL"""
@@ -615,32 +640,118 @@ def tab_roster_by_day(con: sqlite3.Connection, match_date: str | None = None) ->
     if match_date is not None:
         sql += " AND s.match_date=?"
         params = (match_date,)
-    roster: dict[str, set[int]] = {}
+    by_day: dict[str, dict[int, list[str]]] = {}
     resolved: dict[str, int | None] = {}
+    has_players = con.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='players'"
+    ).fetchone() is not None
     for row in con.execute(sql, params).fetchall():
         pid = row["pid"]
-        if pid is None:
-            nick = str(row["nick"] or "")
+        nick = str(row["nick"] or "")
+        if pid is None and has_players:
             if nick not in resolved:
                 resolved[nick] = resolve_player_id_in_connection(con, nick)
             pid = resolved[nick]
         if pid is not None:
-            roster.setdefault(str(row["day"]), set()).add(int(pid))
-    return roster
+            nicks = by_day.setdefault(str(row["day"]), {}).setdefault(int(pid), [])
+            if nick and nick not in nicks:
+                nicks.append(nick)
+    return by_day
+
+
+def tab_roster_by_day(con: sqlite3.Connection, match_date: str | None = None) -> dict[str, set[int]]:
+    """match_date → id игроков, найденных на табах этого дня (по одному дню, если дата задана).
+
+    Строки таба без привязки (player_id IS NULL) сверяются по нику так же, как на странице дня
+    в админ-панели. Дни, где ни один ник таба не опознан, в результат не попадают: такой «пустой»
+    таб не должен скрывать весь состав.
+    """
+    return {day: set(players) for day, players in tab_nicks_by_day(con, match_date).items() if players}
+
+
+def twink_unscanned_by_report_row(
+    con: sqlite3.Connection,
+    match_date: str | None = None,
+    *,
+    tab_nicks: dict[str, dict[int, list[str]]] | None = None,
+) -> dict[tuple[int, int], list[str]]:
+    """{(report_id, row_no): [ник_твинка_на_табе, ...]} для строк отчёта с total_grenades=0,
+    где гранаты сканировались с мейна, а на табе дня игрок был только с другого аккаунта (твинка)."""
+    kv_cols = {r[1] for r in con.execute("PRAGMA table_info(kv_daily_players)")}
+    if not {"report_id", "row_no", "player_id", "raw_nick", "total_grenades"} <= kv_cols:
+        return {}
+    if con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='kv_daily_reports'").fetchone() is None:
+        return {}
+    if tab_nicks is None:
+        tab_nicks = tab_nicks_by_day(con, match_date)
+    if not tab_nicks:
+        return {}
+    has_players = con.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='players'"
+    ).fetchone() is not None
+    join_players = "LEFT JOIN players p ON p.id=k.player_id" if has_players else ""
+    canon_col = "p.canonical_nick" if has_players else "NULL"
+    sql = f"""SELECT r.id AS report_id, r.match_date AS day, k.row_no AS row_no,
+                     k.player_id AS pid, k.raw_nick AS raw_nick, {canon_col} AS canonical_nick
+              FROM kv_daily_reports r
+              JOIN kv_daily_players k ON k.report_id=r.id
+              {join_players}
+              WHERE k.total_grenades=0"""
+    params: tuple[Any, ...] = ()
+    if match_date is not None:
+        sql += " AND r.match_date=?"
+        params = (match_date,)
+    out: dict[tuple[int, int], list[str]] = {}
+    resolved: dict[str, int | None] = {}
+    for row in con.execute(sql, params).fetchall():
+        pid = row["pid"]
+        raw_nick = str(row["raw_nick"] or "").strip()
+        if pid is None and has_players and raw_nick:
+            if raw_nick not in resolved:
+                resolved[raw_nick] = resolve_player_id_in_connection(con, raw_nick)
+            pid = resolved[raw_nick]
+        if pid is None:
+            continue
+        nicks = tab_nicks.get(str(row["day"]), {}).get(int(pid))
+        if not nicks:
+            continue
+        scanned = raw_nick or str(row["canonical_nick"] or "").strip()
+        if not scanned:
+            continue
+        if not any(same_character_nick(scanned, tn) for tn in nicks):
+            out[(int(row["report_id"]), int(row["row_no"]))] = list(nicks)
+    return out
 
 
 def prepare_tab_filter(con: sqlite3.Connection) -> None:
-    """Заполнить на этом соединении временную таблицу kv_tab_roster(match_date, player_id).
+    """Заполнить на этом соединении временные таблицы kv_tab_roster и kv_twink_unscanned.
 
-    Нужна перед любым SQL с played_filter(); таблица живёт только на этом соединении.
+    Нужна перед любым SQL с played_filter() / effective_grenades_sql(); таблицы живут только на этом соединении.
     """
+    by_day = tab_nicks_by_day(con)
     con.execute("CREATE TEMP TABLE IF NOT EXISTS kv_tab_roster("
                 "match_date TEXT NOT NULL, player_id INTEGER NOT NULL, PRIMARY KEY(match_date, player_id))")
     con.execute("DELETE FROM kv_tab_roster")
     con.executemany(
         "INSERT INTO kv_tab_roster(match_date, player_id) VALUES(?,?)",
-        [(day, pid) for day, ids in tab_roster_by_day(con).items() for pid in sorted(ids)],
+        [(day, pid) for day, ids in by_day.items() for pid in sorted(ids)],
     )
+    twinks = twink_unscanned_by_report_row(con, tab_nicks=by_day)
+    con.execute("CREATE TEMP TABLE IF NOT EXISTS kv_twink_unscanned("
+                "report_id INTEGER NOT NULL, row_no INTEGER NOT NULL, PRIMARY KEY(report_id, row_no))")
+    con.execute("DELETE FROM kv_twink_unscanned")
+    if twinks:
+        con.executemany(
+            "INSERT INTO kv_twink_unscanned(report_id, row_no) VALUES(?,?)",
+            sorted(twinks),
+        )
+
+
+def effective_grenades_sql(report_col: str, row_no_col: str, total_col: str) -> str:
+    """SQL-выражение гранат: NULL («не отсканировано»), если в отчёте 0 с мейна, а на табе дня был твинк."""
+    return (f"(CASE WHEN EXISTS (SELECT 1 FROM kv_twink_unscanned _tu "
+            f"WHERE _tu.report_id={report_col} AND _tu.row_no={row_no_col}) "
+            f"THEN NULL ELSE {total_col} END)")
 
 
 def played_filter(date_col: str, player_col: str) -> str:
@@ -2549,7 +2660,8 @@ def collect_kv_daily_stats(db_path, date_from=None, date_to=None, guild_id=None)
         report_where = " WHERE " + " AND ".join(report_filters) if report_filters else ""
         # день с табом: гранаты и войс считаются только у игроков с таба (см. tab_roster_by_day)
         prepare_tab_filter(con)
-        report_sql = ("SELECT r.match_date,p.player_id,p.raw_nick,p.squad_label,p.total_grenades,p.voice_seconds,"
+        eff_g = effective_grenades_sql("p.report_id", "p.row_no", "p.total_grenades")
+        report_sql = (f"SELECT r.match_date,p.player_id,p.raw_nick,p.squad_label,{eff_g} AS total_grenades,p.voice_seconds,"
                       f"CASE WHEN {played_filter('r.match_date', 'p.player_id')} THEN 1 ELSE 0 END AS played "
                       """FROM kv_daily_reports r
                         JOIN kv_daily_players p ON p.report_id=r.id""" + report_where + " ORDER BY r.match_date,r.id")

@@ -171,5 +171,114 @@ class GrenadeAverageTests(unittest.TestCase):
         self.assertIn(">—</td>", alpha)
 
 
+class TwinkUnscannedGrenadesTests(unittest.TestCase):
+    """Если игрок играл КВ на твинке (алиас или ручная привязка), а бот сканировал мейна и записал 0 гранат,
+    этот 0 — не настоящий ноль, а «не отсканировано» («—»). При этом опечатка OCR мейна остаётся тем же персонажем."""
+
+    def setUp(self):
+        self.env = patch.dict(os.environ, {}, clear=False)
+        self.env.start()
+        for key in ("ADMIN_PASSWORD", "ADMIN_TRUST_PROXY"):
+            os.environ.pop(key, None)
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = Path(self.tmp.name) / "scan_stats.sqlite3"
+        player_store.ensure_schema(self.db)
+        player_store.upsert_guild_config(self.db, GUILD)
+        self.nyai = player_store.upsert_binding(self.db, 101, "Nyai", guild_id=GUILD)
+        self.peer = player_store.upsert_binding(self.db, 102, "KROWA_DASHA", guild_id=GUILD)
+        player_store.upsert_roster_member(self.db, GUILD, self.nyai, squad_id=1, slot=1)
+        player_store.upsert_roster_member(self.db, GUILD, self.peer, squad_id=1, slot=2)
+        player_store.add_alias(self.db, "Nyai", "Последний_Миг")
+        # Дни 1–2: оба на мейнах; Дни 3–4: Nyai играет с твинка Последний_Миг (мейн отсканирован = 0),
+        # а KROWA_DASHA на мейне (на табе OCR-опечатка KROWA_PASHA и реальные 0 гранат в день 4).
+        self._seed_day("2026-11-20", [("Nyai", self.nyai, 20), ("KROWA_DASHA", self.peer, 10)],
+                       [("Nyai", self.nyai, 40), ("KROWA_DASHA", self.peer, 30)])
+        self._seed_day("2026-11-21", [("Nyai", self.nyai, 18), ("KROWA_DASHA", self.peer, 12)],
+                       [("Nyai", self.nyai, 50), ("KROWA_DASHA", self.peer, 30)])
+        self._seed_day("2026-11-26", [("Последний_Миг", self.nyai, 25), ("KROWA_DASHA", self.peer, 10)],
+                       [("Nyai", self.nyai, 0), ("KROWA_DASHA", self.peer, 40)])
+        self._seed_day("2026-11-27", [("Последний_Миг", None, 22), ("KROWA_PASHA", self.peer, 8)],
+                       [("Nyai", self.nyai, 0), ("KROWA_DASHA", self.peer, 0)])
+        self.patch = patch.object(admin_ui, "DB_PATH", self.db)
+        self.patch.start()
+        self.client = admin_ui.app.test_client()
+        self.local = "http://localhost:8787"
+
+    def tearDown(self):
+        self.patch.stop()
+        self.tmp.cleanup()
+        self.env.stop()
+
+    def _seed_day(self, day, tab_rows, report_rows):
+        with closing(player_store.connect(self.db)) as con:
+            sid = con.execute(
+                """INSERT INTO scans(stage,map,guild_id,channel_id,user_id,scanned_at,source_filename,match_date)
+                   VALUES(1,'map',?,1,1,?,?,?)""", (GUILD, f"{day} 20:00:00", f"{day}.png", day)).lastrowid
+            for place, (nick, pid, kills) in enumerate(tab_rows, 1):
+                con.execute("""INSERT INTO scan_players(scan_id,place,nick,kills,deaths,assists,score,player_id)
+                               VALUES(?,?,?,?,2,1,?,?)""", (sid, place, nick, kills, kills * 100, pid))
+            rid = con.execute("""INSERT INTO kv_daily_reports(match_date,guild_id,source_path,source_sha256,stage_count)
+                                 VALUES(?,?,?,?,3)""", (day, GUILD, f"runtime:{day}", day)).lastrowid
+            for row_no, (raw_nick, pid, total) in enumerate(report_rows, 1):
+                con.execute("""INSERT INTO kv_daily_players(report_id,row_no,player_id,raw_nick,voice_seconds,attended,total_grenades)
+                               VALUES(?,?,?,?,600,1,?)""", (rid, row_no, pid, raw_nick, total))
+                con.executemany("INSERT INTO kv_daily_grenade_stages(report_id,row_no,stage_no,grenades) VALUES(?,?,?,?)",
+                                [(rid, row_no, 1, total), (rid, row_no, 2, 0), (rid, row_no, 3, 0)])
+
+    def _players_row(self, query, nick):
+        html = self.client.get("/players" + query, base_url=self.local).get_data(as_text=True)
+        for row in re.findall(r"<tr class='player-row'>(.*?)</tr>", html, flags=re.S):
+            cells = [re.sub(r"<[^>]+>", "", c).strip() for c in re.findall(r"<td[^>]*>(.*?)</td>", row, flags=re.S)]
+            if cells[0] == nick:
+                return cells, row
+        self.fail(f"row not found: {nick}")
+
+    def test_same_character_nick_separates_ocr_typos_from_twinks(self):
+        self.assertTrue(player_store.same_character_nick("iovecuit", "lovecult"))
+        self.assertTrue(player_store.same_character_nick("AHAHAHAHAHHA", "АХАХАХАНАННА"))
+        self.assertTrue(player_store.same_character_nick("KROWA_DASHA", "KROWA_PASHA"))
+        self.assertFalse(player_store.same_character_nick("Nyai", "Последний_Миг"))
+        self.assertFalse(player_store.same_character_nick("AlsoAlonePlayer", "Пачка_Пельменей"))
+        self.assertFalse(player_store.same_character_nick("Chibrick", "Houfuku"))
+
+    def test_twink_days_show_dash_instead_of_zero_and_do_not_lower_average_or_eff(self):
+        # Последние 2 дня: Nyai играл оба дня с твинка → Дни=2, Гр. ср.=«—», EFF=100.0 (лучший по табу без штрафа)
+        cells_2, _ = self._players_row("?days=2", "Nyai")
+        self.assertEqual(cells_2, ["Nyai", "2", "—", "100.0"])
+        # У KROWA_DASHA на 27.11 OCR-опечатка KROWA_PASHA того же мейна → реальный 0 засчитан: (40 + 0) / 2 = 20
+        peer_2, _ = self._players_row("?days=2", "KROWA_DASHA")
+        self.assertEqual(peer_2[:3], ["KROWA_DASHA", "2", "20"])
+
+        # За всё время (4 дня): у Nyai среднее только по 2 дням мейна (40 + 50) / 2 = 45, а не 90 / 4 = 23
+        cells_all, row_html = self._players_row("", "Nyai")
+        self.assertEqual(cells_all[:3], ["Nyai", "4", "45"])
+        self.assertIn("ещё 2 дня без отсканированных гранат не учтены", row_html)
+
+    def test_day_and_player_pages_show_unscanned_and_preserve_underlying_zero_until_manual_edit(self):
+        day_html = self.client.get("/day/2026-11-26", base_url=self.local).get_data(as_text=True)
+        self.assertIn(">твинк</span>", day_html)
+        form = day_html[day_html.index("<form class='day-edit'"):]
+        fields = dict(re.findall(r"<input[^>]*name='([^']+)'[^>]*value='([^']*)'", form))
+        self.assertEqual(fields["w1"], "")                                # пусто («—»), а не «0»
+        # Обычное сохранение страницы не портит сырую строку в БД
+        self.client.post("/day/2026-11-26/save", base_url=self.local, data=fields)
+        with closing(player_store.connect(self.db)) as con:
+            raw_val = con.execute("SELECT k.total_grenades FROM kv_daily_players k JOIN kv_daily_reports r ON r.id=k.report_id "
+                                  "WHERE r.match_date='2026-11-26' AND k.row_no=1").fetchone()[0]
+        self.assertEqual(raw_val, 0)
+
+        # Профиль игрока: плитка «Гранат за КВ» = 45, а в строке 26.11 прочерк с пояснением про твинка
+        prof = self.client.get(f"/player/{self.nyai}", base_url=self.local).get_data(as_text=True)
+        self.assertIn("<label>Гранат за КВ</label><b>45</b>", prof)
+        row_26 = re.search(r"<tr><td class='nick grow'><a href='/day/2026-11-26'>.*?</tr>", prof, re.S).group(0)
+        self.assertIn("Играл с другого аккаунта (твинка)", row_26)
+
+        # Ручной ввод числа на странице дня сохраняется и начинает учитываться
+        fields["w1"] = "35"
+        self.client.post("/day/2026-11-26/save", base_url=self.local, data=fields)
+        cells_2, _ = self._players_row("?days=2", "Nyai")
+        self.assertEqual(cells_2[:3], ["Nyai", "2", "35"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -688,6 +688,7 @@ def day_efficiencies(con: Any, only_dates: Any = None) -> dict[str, dict[int, fl
     Игрока без таба в этот день в словаре дня нет.
     """
     _ensure_archive_table(con)
+    player_store.prepare_tab_filter(con)
     allowed = None if only_dates is None else {str(d) for d in only_dates}
     rows = q(con, """
         SELECT s.match_date date, s.id scan_id, sp.player_id, sp.nick,
@@ -698,11 +699,14 @@ def day_efficiencies(con: Any, only_dates: Any = None) -> dict[str, dict[int, fl
           AND NOT EXISTS (SELECT 1 FROM archived_days _a WHERE _a.match_date=s.match_date)
         ORDER BY s.match_date, s.id, sp.place
     """)
-    totals = {(str(r["date"]), int(r["player_id"])): r["grenades"] for r in q(con, """
-        SELECT r.match_date date, k.player_id, MAX(k.total_grenades) grenades
+    kv_cols = {r[1] for r in con.execute("PRAGMA table_info(kv_daily_players)")}
+    g_expr = (player_store.effective_grenades_sql("k.report_id", "k.row_no", "k.total_grenades")
+              if "row_no" in kv_cols else "k.total_grenades")
+    totals = {(str(r["date"]), int(r["player_id"])): r["grenades"] for r in q(con, f"""
+        SELECT r.match_date date, k.player_id, MAX({g_expr}) grenades
         FROM kv_daily_reports r
         JOIN kv_daily_players k ON k.report_id=r.id
-        WHERE k.player_id IS NOT NULL AND k.total_grenades IS NOT NULL
+        WHERE k.player_id IS NOT NULL AND {g_expr} IS NOT NULL
         GROUP BY r.match_date, k.player_id
     """)}
     tabs_by_day: dict[str, dict[int, list[tuple[int, dict[str, float | None]]]]] = {}
@@ -939,10 +943,11 @@ def players():
         # игрок × день: гранаты (максимум за день) и факт участия (отчёт или таб);
         # в дне с табом отчёт считается только у игроков с таба
         player_store.prepare_tab_filter(con)
+        eff_g = player_store.effective_grenades_sql("k.report_id", "k.row_no", "k.total_grenades")
         attendance: dict[int, dict[str, int | None]] = {}      # None — гранаты за день не отсканированы
         for r in q(con, f"""
                 SELECT player_id, match_date, MAX(g) grenades FROM (
-                    SELECT k.player_id player_id, r.match_date match_date, k.total_grenades g
+                    SELECT k.player_id player_id, r.match_date match_date, {eff_g} g
                     FROM kv_daily_players k JOIN kv_daily_reports r ON r.id=k.report_id
                     WHERE k.player_id IS NOT NULL
                       AND {player_store.played_filter('r.match_date', 'k.player_id')}
@@ -1108,9 +1113,11 @@ def _player_history(con: Any, player_id: int) -> dict[str, Any]:
     roster_days = {r["match_date"] for r in q(con, "SELECT DISTINCT match_date FROM kv_tab_roster")}
     on_tab = {r["match_date"] for r in q(
         con, "SELECT match_date FROM kv_tab_roster WHERE player_id=?", (player_id,))}
-    reports = {r["date"]: r for r in q(con, """
-        SELECT r.match_date date, MAX(k.total_grenades) total, MAX(k.voice_seconds) voice,
-               MAX(k.attended) attended
+    eff_g = player_store.effective_grenades_sql("k.report_id", "k.row_no", "k.total_grenades")
+    reports = {r["date"]: r for r in q(con, f"""
+        SELECT r.match_date date, MAX({eff_g}) total, MAX(k.voice_seconds) voice,
+               MAX(k.attended) attended,
+               MAX(CASE WHEN k.total_grenades=0 AND {eff_g} IS NULL THEN 1 ELSE 0 END) twink_unscanned
         FROM kv_daily_players k JOIN kv_daily_reports r ON r.id=k.report_id
         WHERE k.player_id=? GROUP BY r.match_date""", (player_id,)) if r["date"] in allowed}
     tabs: dict[str, list[dict[str, Any]]] = {}
@@ -1163,7 +1170,8 @@ def _player_history(con: Any, player_id: int) -> dict[str, Any]:
         row: dict[str, Any] = {"date": d, "status": status, "total": None, "voice": None, "attended": None,
                                "joined": joined, "eff": eff_by_day.get(d), "tabs": tabs.get(d, []), "note": ""}
         if rep:
-            row.update(total=rep["total"], voice=rep["voice"], attended=rep["attended"])
+            row.update(total=rep["total"], voice=rep["voice"], attended=rep["attended"],
+                       twink_unscanned=bool(rep.get("twink_unscanned")))
         if status == "came":
             # пришёл, но на табе его нет: что именно о нём известно (и, если есть гранаты, возможно, ник на табе не опознан)
             bits = []
@@ -1323,7 +1331,9 @@ def player(player_id: int):
                 trs.append(f"<tr class='{r['status']}'>{link}{pill}<td class='note' colspan='{ncols - 2}'></td></tr>")
             continue
         if r["total"] is None:
-            gren = "<td class='na'>—</td>"
+            tip = (" title='Играл с другого аккаунта (твинка) — гранаты мейна (0) не учитываются'"
+                   if r.get("twink_unscanned") else "")
+            gren = f"<td class='na'{tip}>—</td>"
         else:
             flag = (f" <span class='flag' title='Максимум и больше 150 — проверить на накрутку'>{icon('alert')}</span>"
                     if r["total"] == max_total and max_total > 150 else "")
@@ -1373,6 +1383,7 @@ def _day_data(con: Any, date: str):
                          WHERE match_date=? ORDER BY id DESC LIMIT 1""", (date,))
     krows: list[dict[str, Any]] = []
     if report:
+        twink_rows = player_store.twink_unscanned_by_report_row(con, match_date=date)
         krows = q(con, """SELECT k.row_no, k.player_id, k.raw_nick, k.discord_username,
                           k.squad_label, k.total_grenades, k.voice_seconds, k.attended,
                           p.canonical_nick
@@ -1387,6 +1398,11 @@ def _day_data(con: Any, date: str):
                                     WHERE report_id=? AND row_no=?""",
                                   (report["id"], k["row_no"])):
                 stages[int(r["stage_no"])] = None if r["grenades"] is None else int(r["grenades"])
+            twinks = twink_rows.get((int(report["id"]), int(k["row_no"])))
+            if twinks:
+                k["twink_nicks"] = twinks
+                k["total_grenades"] = None
+                stages = {stage_no: None for stage_no in stages}
             k["stages"] = stages
     return scans, report, krows
 
@@ -1515,6 +1531,9 @@ def day(date: str):
             source_badge = " <span class='source-badge' title='Есть в табе, но нет в отчёте гранат/войса'>только таб</span>"
         else:
             row_no = int(k["row_no"])
+            twinks = k.get("twink_nicks")
+            twink_tip = (f"Играл на твинке ({', '.join(twinks)}), а гранаты сканировались с "
+                         f"{k.get('raw_nick') or nick} — не отсканировано" if twinks else "")
             if mode == "stages":
                 gcells = ""
                 for i in range(1, max_stage + 1):
@@ -1522,14 +1541,17 @@ def day(date: str):
                     shown = "" if val is None else val
                     gcells += (f"<td class='gcol'><input type='number' min='0' "
                                f"name='g{row_no}_{i}' value='{shown}' placeholder='·'></td>")
+                unscanned_tip = esc(twink_tip or "не отсканировано")
                 total_cell = (f"<td class='total'>{k['total_grenades']}</td>" if k['total_grenades'] is not None
-                              else "<td class='total dim' title='не отсканировано'>—</td>")
+                              else f"<td class='total dim' title='{unscanned_tip}'>—</td>")
             else:
                 gcells = ""
+                input_tip = esc((twink_tip + "; можно вписать вручную")
+                                if twink_tip else "гранат за день (всего); пусто — не отсканировано")
                 total_cell = (f"<td class='gcol'><input type='number' min='0' "
                               f"name='w{row_no}' placeholder='—' "
                               f"value='{'' if k['total_grenades'] is None else k['total_grenades']}' "
-                              f"title='гранат за день (всего); пусто — не отсканировано'></td>")
+                              f"title='{input_tip}'></td>")
             voice_cell = (f"<td><input type='text' inputmode='numeric' name='v{row_no}' "
                           f"value='{'' if k['voice_seconds'] is None else fmt_sec(k['voice_seconds'])}' placeholder='—' "
                           "title='минуты:секунды; пусто — не отсканировано'></td>")
@@ -1537,7 +1559,8 @@ def day(date: str):
                            f"formaction='{save_url}' data-confirm='Удалить гранаты и войс "
                            f"{esc(nick)} за {fmt_date_ru(date)}?' aria-label='Удалить строку' title='Удалить строку'>"
                            f"{icon('x')}</button></td>")
-            source_badge = ""
+            source_badge = (f" <span class='source-badge' title='{esc(twink_tip)}'>твинк</span>"
+                            if twinks else "")
 
         link = (f"<a href='{url_for('player', player_id=k['player_id'])}'>{esc(nick)}</a>"
                 if k["player_id"] else esc(nick))
@@ -1983,6 +2006,7 @@ def day_save(date: str):
 
         report = one(con, """SELECT id,stage_count FROM kv_daily_reports WHERE match_date=?
                              ORDER BY id DESC LIMIT 1""", (date,))
+        twink_rows_before = player_store.twink_unscanned_by_report_row(con, match_date=date) if report else {}
 
         # удаление строки игрока (гранаты+войс за день)
         del_row = _to_int(form.get("__del_row"))
@@ -2064,7 +2088,10 @@ def day_save(date: str):
                 row_no = int(key[1:])
                 cur = one(con, """SELECT total_grenades FROM kv_daily_players
                                   WHERE report_id=? AND row_no=?""", (rid, row_no))
-                if cur is None or cur["total_grenades"] == num:
+                if cur is None:
+                    continue
+                shown_cur = None if (rid, row_no) in twink_rows_before else cur["total_grenades"]
+                if shown_cur == num:
                     continue
                 con.execute("""DELETE FROM kv_daily_grenade_stages
                                WHERE report_id=? AND row_no=?""", (rid, row_no))
@@ -2087,7 +2114,9 @@ def day_save(date: str):
                 existing = {r["stage_no"]: r["grenades"] for r in con.execute(
                     "SELECT stage_no,grenades FROM kv_daily_grenade_stages WHERE report_id=? AND row_no=?",
                     (rid, row_no))}
-                if all(existing.get(stage_no) == val for stage_no, val in stages.items()):
+                shown_existing = ({s: None for s in existing}
+                                  if (rid, row_no) in twink_rows_before else existing)
+                if all(shown_existing.get(stage_no) == val for stage_no, val in stages.items()):
                     continue  # retain an independently measured endpoint total
                 for stage_no, val in stages.items():
                     if val is None:
