@@ -76,8 +76,8 @@ class EfficiencyFormulaTests(unittest.TestCase):
         # p1 лучший по табу, но гранат нет; у p2 по табу худший, зато гранаты максимальные
         result = eff([self._three()], {2: 80, 3: 10})
         self.assertEqual(result[1], 100.0)               # без гранат — чистый таб
-        self.assertEqual(result[2], 10.0)                # 0 по табу + 100 за гранаты × 0.10
-        self.assertEqual(result[3], 45.0)                # 50 × 0.90 + 0 × 0.10
+        self.assertEqual(result[2], 15.0)                # 0 по табу + 100 за гранаты × 0.15
+        self.assertEqual(result[3], 42.5)                # 50 × 0.85 + 0 × 0.15
         self.assertGreater(result[3], result[2])
 
     def test_none_is_the_same_as_absent(self):
@@ -85,14 +85,14 @@ class EfficiencyFormulaTests(unittest.TestCase):
                          eff([self._three()], {2: 80, 3: 10}))
 
     def test_zero_grenades_is_a_real_zero_and_lowers_eff(self):
-        # p1 лучший по табу, но кинул 0 гранат, когда остальные кидали: это минус 10 очков
+        # p1 лучший по табу, но кинул 0 гранат, когда остальные кидали: это минус 15 очков
         result = eff([self._three()], {1: 0, 2: 80, 3: 10})
-        self.assertEqual(result, {1: 90.0, 2: 10.0, 3: 50.0})
+        self.assertEqual(result, {1: 85.0, 2: 15.0, 3: 50.0})
 
     def test_zero_is_not_the_same_as_not_scanned(self):
         scanned_zero = eff([self._three()], {1: 0, 2: 80, 3: 10})
         not_scanned = eff([self._three()], {1: None, 2: 80, 3: 10})
-        self.assertEqual(scanned_zero[1], 90.0)       # нулю гранат — минус 10 очков
+        self.assertEqual(scanned_zero[1], 85.0)       # нулю гранат — минус 15 очков
         self.assertEqual(not_scanned[1], 100.0)       # не отсканировано — гранаты просто пропущены
 
     def test_grenades_ignored_when_nothing_to_compare(self):
@@ -107,7 +107,7 @@ class EfficiencyFormulaTests(unittest.TestCase):
         tab2 = [(1, same), (3, same)]
         # p1 играл 2 таба (40 -> 20 на таб), p2 — один (30 -> 30 на таб), p3 — 2 таба (20 -> 10 на таб)
         result = eff([tab1, tab2], {1: 40, 2: 30, 3: 20})
-        self.assertEqual(result, {1: 50.0, 2: 55.0, 3: 45.0})
+        self.assertEqual(result, {1: 50.0, 2: 57.5, 3: 42.5})
         # а если загружены не все табы дня (2 из 3 этапов), делим суточные гранаты на 3 этапа для всех одинаково
         incomplete = {k: round(v, 1) for k, v in admin_ui.day_efficiency(
             [tab1, tab2], {1: 30, 2: 30, 3: 30}, expected_stages=3
