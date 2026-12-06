@@ -227,7 +227,7 @@ class PlayerPageTests(unittest.TestCase):
         labels = re.findall(r"<div class='metric'[^>]*><label>(.*?)</label>", html)
         self.assertEqual(labels, ["КД", "Гранат за КВ", "EFF", "Явка", "Войс за КВ ср."])
         self.assertIn("<label>КД</label><b>2.67</b>", html)                  # 16 убийств / 6 смертей по табам D1, D2; без подписи
-        self.assertIn("<label>Гранат за КВ</label><b>21</b>", html)          # (12 + 20 + 30) / 3 дня; «за таб» убрано
+        self.assertIn("<label>Гранат за КВ</label><b>16</b>", html)          # по дням с табами (D1=12 + D2=20) / 2 дня; совпадает с /players
         self.assertIn("<label>EFF</label><b>100.0<span class='of'>из 100</span></b>", html)
         self.assertIn("<label>Явка</label><b>4<span class='of'>из 5 · 80%</span></b>", html)
         # войс: D1 600 + D2 1250 + D3 300 (пришёл, не играл) + D6 900 = 3050 с на 4 дня

@@ -632,26 +632,39 @@ def not_archived(column: str) -> str:
 # игроку алиас — и он сразу возвращается. Дни без таба считаются как раньше, по всему отчёту.
 # ---------------------------------------------------------------------------
 def tab_nicks_by_day(con: sqlite3.Connection, match_date: str | None = None) -> dict[str, dict[int, list[str]]]:
-    """match_date → {player_id: [ник на табе, ...]} для всех опознанных строк табов."""
-    sql = """SELECT s.match_date AS day, sp.player_id AS pid, sp.nick AS nick
+    """match_date → {player_id: [ник на табе, ...]} для всех опознанных строк табов.
+
+    Непривязанные строки (player_id IS NULL) резолвятся только если этот игрок ещё не присутствует
+    в том же самом табе отдельной привязанной строкой (чтобы чужой человек на общем твинке не склеивался с мейном).
+    """
+    sql = """SELECT s.id AS scan_id, s.match_date AS day, sp.player_id AS pid, sp.nick AS nick
              FROM scan_players sp JOIN scans s ON s.id=sp.scan_id
              WHERE s.match_date IS NOT NULL"""
     params: tuple[Any, ...] = ()
     if match_date is not None:
         sql += " AND s.match_date=?"
         params = (match_date,)
+    raw_rows = con.execute(sql, params).fetchall()
+    bound_in_scan: dict[int, set[int]] = {}
+    for row in raw_rows:
+        if row["pid"] is not None:
+            bound_in_scan.setdefault(int(row["scan_id"]), set()).add(int(row["pid"]))
     by_day: dict[str, dict[int, list[str]]] = {}
     resolved: dict[str, int | None] = {}
     has_players = con.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='players'"
     ).fetchone() is not None
-    for row in con.execute(sql, params).fetchall():
+    for row in raw_rows:
         pid = row["pid"]
         nick = str(row["nick"] or "")
+        scan_id = int(row["scan_id"])
         if pid is None and has_players:
             if nick not in resolved:
                 resolved[nick] = resolve_player_id_in_connection(con, nick)
-            pid = resolved[nick]
+            cand = resolved[nick]
+            if cand is not None and cand not in bound_in_scan.get(scan_id, set()):
+                pid = cand
+                bound_in_scan.setdefault(scan_id, set()).add(int(pid))
         if pid is not None:
             nicks = by_day.setdefault(str(row["day"]), {}).setdefault(int(pid), [])
             if nick and nick not in nicks:
@@ -1303,6 +1316,28 @@ def save_scan_result(
                 con.commit()
                 return ScanSaveResult(int(existing[0]), False)
             scan_id = int(cursor.lastrowid)
+            # Сначала привязываем точные основные ники, а затем алиасы/нечёткие только если этого игрока
+            # ещё нет в этом же табе (один человек не играет одновременно с двух аккаунтов в одном бою).
+            canon_by_norm = {
+                _norm(str(r["canonical_nick"])): int(r["id"])
+                for r in con.execute("SELECT id, canonical_nick FROM players")
+            }
+            resolved_pids: list[int | None] = [None] * len(rows)
+            used_pids: set[int] = set()
+            for idx, row in enumerate(rows):
+                nick_str = str(row["nickname"]).strip()
+                exact_pid = canon_by_norm.get(_norm(nick_str))
+                if exact_pid is not None and exact_pid not in used_pids:
+                    resolved_pids[idx] = exact_pid
+                    used_pids.add(exact_pid)
+            for idx, row in enumerate(rows):
+                if resolved_pids[idx] is not None:
+                    continue
+                nick_str = str(row["nickname"]).strip()
+                cand = resolve_player_id_in_connection(con, nick_str, guild_id)
+                if cand is not None and cand not in used_pids:
+                    resolved_pids[idx] = cand
+                    used_pids.add(cand)
             con.executemany(
                 """INSERT INTO scan_players
                    (scan_id,place,nick,kills,deaths,assists,score,player_id)
@@ -1311,10 +1346,8 @@ def save_scan_result(
                     scan_id, int(row["place"]), str(row["nickname"]).strip(),
                     int(row["kills"]), int(row["deaths"]), int(row["assists"]),
                     int(row["score"]) if row.get("score") is not None else None,
-                    resolve_player_id_in_connection(
-                        con, str(row["nickname"]).strip(), guild_id
-                    ),
-                ) for row in rows],
+                    resolved_pids[idx],
+                ) for idx, row in enumerate(rows)],
             )
             con.commit()
             return ScanSaveResult(scan_id, True)
@@ -1364,13 +1397,19 @@ def link_scan_rows(db_path: Path | str) -> int:
         if not exists:
             return 0
         rows = con.execute(
-            """SELECT sp.id,sp.nick,s.guild_id FROM scan_players sp
+            """SELECT sp.id,sp.scan_id,sp.nick,s.guild_id FROM scan_players sp
                JOIN scans s ON s.id=sp.scan_id WHERE sp.player_id IS NULL"""
         ).fetchall()
         linked = 0
         for row in rows:
             match = match_player_in_connection(con, str(row["nick"]), row["guild_id"])
             if match.player_id is not None:
+                already = con.execute(
+                    "SELECT 1 FROM scan_players WHERE scan_id=? AND player_id=? LIMIT 1",
+                    (row["scan_id"], match.player_id),
+                ).fetchone()
+                if already is not None:
+                    continue
                 con.execute("UPDATE scan_players SET player_id=? WHERE id=?",
                             (match.player_id, row["id"]))
                 linked += 1
@@ -1633,6 +1672,15 @@ def _ensure_final_daily_report(con: sqlite3.Connection, session_id: int) -> None
         con.executemany("""INSERT INTO kv_daily_grenade_stages
             (report_id,row_no,stage_no,grenades) VALUES(?,?,?,?)""",
             [(rid, row_no, i, value) for i, value in enumerate(stages, 1)])
+    # Если это полный состав (>=20 чел.), табов нет и за вечер почти никто не кидал гранат (<10 человек с >=5 гренами),
+    # значит реального КВ не было (выходной / перерыв) — сразу кладём день в архив (при желании возвращается в 1 клик).
+    if len(rows) >= 20:
+        active_throwers = sum(1 for *_, total in rows if (total or 0) >= 5)
+        has_scans = con.execute("SELECT 1 FROM scans WHERE match_date=? LIMIT 1", (day,)).fetchone() is not None
+        if active_throwers < 10 and not has_scans:
+            con.execute("""CREATE TABLE IF NOT EXISTS archived_days(
+                match_date TEXT PRIMARY KEY, archived_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)""")
+            con.execute("INSERT OR IGNORE INTO archived_days(match_date) VALUES(?)", (day,))
 
 
 def recover_daily_reports(db_path: Path | str) -> int:

@@ -39,15 +39,18 @@ class EfficiencyFormulaTests(unittest.TestCase):
         tab = [(1, T(100, 1, 0, 9000)),
                (2, T(10, 5, 0, 500)), (3, T(9, 5, 0, 400)),
                (4, T(8, 5, 0, 300)), (5, T(7, 5, 0, 200))]
-        # при min–max второй получил бы ≈3 из 100
-        self.assertEqual(eff([tab]), {1: 100.0, 2: 75.0, 3: 50.0, 4: 25.0, 5: 0.0})
+        # при чистом min–max второй получил бы ≈3 из 100; гибрид с капом 2.5× медианы держит 2-го высоко (~61)
+        r = eff([tab])
+        self.assertEqual((r[1], r[3], r[5]), (100.0, 50.0, 0.0))
+        self.assertGreater(r[2], 55.0)
+        self.assertTrue(r[1] > r[2] > r[3] > r[4] > r[5])
 
     def test_equal_results_share_the_average_rank(self):
         same = T(10, 2, 2, 1000)
         tab = [(1, same), (2, same), (3, same), (4, T(1, 5, 0, 10))]
         result = admin_ui.day_efficiency([tab])
         for pid in (1, 2, 3):
-            self.assertAlmostEqual(result[pid], 200 / 3)
+            self.assertAlmostEqual(result[pid], 0.70 * (200 / 3) + 0.30 * 50.0)
         self.assertEqual(result[4], 0.0)
 
     def test_tab_with_one_player_has_nobody_to_compare_with(self):
@@ -73,8 +76,8 @@ class EfficiencyFormulaTests(unittest.TestCase):
         # p1 лучший по табу, но гранат нет; у p2 по табу худший, зато гранаты максимальные
         result = eff([self._three()], {2: 80, 3: 10})
         self.assertEqual(result[1], 100.0)               # без гранат — чистый таб
-        self.assertEqual(result[2], 15.0)                # 0 по табу + 100 за гранаты × 0.15
-        self.assertEqual(result[3], 42.5)                # 50 × 0.85 + 0 × 0.15
+        self.assertEqual(result[2], 10.0)                # 0 по табу + 100 за гранаты × 0.10
+        self.assertEqual(result[3], 45.0)                # 50 × 0.90 + 0 × 0.10
         self.assertGreater(result[3], result[2])
 
     def test_none_is_the_same_as_absent(self):
@@ -82,14 +85,14 @@ class EfficiencyFormulaTests(unittest.TestCase):
                          eff([self._three()], {2: 80, 3: 10}))
 
     def test_zero_grenades_is_a_real_zero_and_lowers_eff(self):
-        # p1 лучший по табу, но кинул 0 гранат, когда остальные кидали: это минус
+        # p1 лучший по табу, но кинул 0 гранат, когда остальные кидали: это минус 10 очков
         result = eff([self._three()], {1: 0, 2: 80, 3: 10})
-        self.assertEqual(result, {1: 85.0, 2: 15.0, 3: 50.0})
+        self.assertEqual(result, {1: 90.0, 2: 10.0, 3: 50.0})
 
     def test_zero_is_not_the_same_as_not_scanned(self):
         scanned_zero = eff([self._three()], {1: 0, 2: 80, 3: 10})
         not_scanned = eff([self._three()], {1: None, 2: 80, 3: 10})
-        self.assertEqual(scanned_zero[1], 85.0)       # нулю гранат — минус 15 очков
+        self.assertEqual(scanned_zero[1], 90.0)       # нулю гранат — минус 10 очков
         self.assertEqual(not_scanned[1], 100.0)       # не отсканировано — гранаты просто пропущены
 
     def test_grenades_ignored_when_nothing_to_compare(self):
@@ -102,9 +105,22 @@ class EfficiencyFormulaTests(unittest.TestCase):
         same = T(10, 2, 2, 1000)
         tab1 = [(1, same), (2, same), (3, same)]
         tab2 = [(1, same), (3, same)]
-        # всего по 60, но p1 играл 2 таба (30 на таб), p2 — один (60 на таб), p3 — 15 на таб
-        result = eff([tab1, tab2], {1: 60, 2: 60, 3: 30})
-        self.assertEqual(result, {1: 50.0, 2: 57.5, 3: 42.5})
+        # p1 играл 2 таба (40 -> 20 на таб), p2 — один (30 -> 30 на таб), p3 — 2 таба (20 -> 10 на таб)
+        result = eff([tab1, tab2], {1: 40, 2: 30, 3: 20})
+        self.assertEqual(result, {1: 50.0, 2: 55.0, 3: 45.0})
+        # а если загружены не все табы дня (2 из 3 этапов), делим суточные гранаты на 3 этапа для всех одинаково
+        incomplete = {k: round(v, 1) for k, v in admin_ui.day_efficiency(
+            [tab1, tab2], {1: 30, 2: 30, 3: 30}, expected_stages=3
+        ).items()}
+        self.assertEqual(incomplete, {1: 50.0, 2: 50.0, 3: 50.0})
+
+    def test_grenade_spam_above_cap_gives_no_extra_advantage(self):
+        same = T(10, 2, 2, 1000)
+        tab = [(1, same), (2, same), (3, same)]
+        # 35 и 150 гранат на таб оба упираются в потолок GRENADE_RATE_CAP=35 и получают одинаковый балл
+        result = admin_ui.day_efficiency([tab], {1: 150, 2: 35, 3: 10})
+        self.assertAlmostEqual(result[1], result[2])
+        self.assertGreater(result[2], result[3])
 
     def test_no_players_no_eff(self):
         self.assertEqual(admin_ui.day_efficiency([]), {})
@@ -242,6 +258,53 @@ class DayFormKeepsMissingGrenadesTests(unittest.TestCase):
         html, _ = self.form_fields("stages")
         self.assertIn("<td class='total dim' title='не отсканировано'>—</td>", html)
         self.assertEqual(len(re.findall(r"<td class='eff'>(?:100\.0|0\.0)</td>", html)), 2)
+
+
+class FairnessRegressionTests(unittest.TestCase):
+    def test_period_eff_is_weighted_by_played_tabs_count(self):
+        con = sqlite3.connect(":memory:")
+        con.row_factory = sqlite3.Row
+        con.executescript("""
+            CREATE TABLE scans(id INTEGER PRIMARY KEY, match_date TEXT);
+            CREATE TABLE scan_players(scan_id INTEGER, place INTEGER, player_id INTEGER, nick TEXT, kills INTEGER, deaths INTEGER, assists INTEGER, score INTEGER);
+            CREATE TABLE kv_daily_reports(id INTEGER PRIMARY KEY, match_date TEXT, stage_count INTEGER);
+            CREATE TABLE kv_daily_players(report_id INTEGER, row_no INTEGER, player_id INTEGER, total_grenades INTEGER);
+            -- День 1: 3 таба (p1 везде лучший -> 100.0, вес 3)
+            INSERT INTO scans VALUES(1,'2026-09-10'),(2,'2026-09-10'),(3,'2026-09-10');
+            -- День 2: 1 таб (p1 худший -> 0.0, вес 1)
+            INSERT INTO scans VALUES(4,'2026-09-11');
+            INSERT INTO scan_players VALUES
+              (1,1,1,'a',10,2,2,2000),(1,2,2,'b',2,5,0,500),
+              (2,1,1,'a',10,2,2,2000),(2,2,2,'b',2,5,0,500),
+              (3,1,1,'a',10,2,2,2000),(3,2,2,'b',2,5,0,500),
+              (4,1,1,'a',2,5,0,500),(4,2,2,'b',10,2,2,2000);
+        """)
+        # (100 * 3 + 0 * 1) / 4 = 75.0 (а не 50.0 при простом среднем по дням)
+        self.assertEqual(admin_ui.average_player_efficiencies(con), {1: 75.0, 2: 25.0})
+        con.close()
+
+    def test_same_scan_alias_does_not_auto_duplicate_player(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "scan_stats.sqlite3"
+            player_store.ensure_schema(db)
+            player_store.upsert_guild_config(db, 1)
+            p1 = player_store.upsert_binding(db, 501, "MainNick", guild_id=1)
+            p2 = player_store.upsert_binding(db, 502, "OtherNick", guild_id=1)
+            with closing(player_store.connect(db)) as con:
+                con.execute("INSERT INTO player_aliases(alias, player_id) VALUES('SharedTwink', ?)", (p1,))
+                scan = con.execute("""INSERT INTO scans(stage,map,guild_id,channel_id,user_id,scanned_at,source_filename,match_date)
+                                      VALUES(1,'m',1,1,1,'t','a.png','2026-11-08')""").lastrowid
+                # p1 уже есть в этом табе как MainNick; чужая строка SharedTwink без player_id не должна приклеиться к p1
+                con.executemany(
+                    "INSERT INTO scan_players(scan_id,place,nick,kills,deaths,assists,score,player_id) VALUES(?,?,?,?,?,?,?,?)",
+                    [(scan, 1, "MainNick", 20, 2, 5, 3000, p1),
+                     (scan, 2, "OtherNick", 10, 5, 2, 1500, p2),
+                     (scan, 3, "SharedTwink", 1, 9, 0, 100, None)],
+                )
+                con.commit()
+                effs = admin_ui.day_efficiencies(con)["2026-11-08"]
+                # p1 остаётся единоличным лидером (100.0), худшая строка SharedTwink ему не приписалась
+                self.assertEqual(effs[p1], 100.0)
 
 
 if __name__ == "__main__":

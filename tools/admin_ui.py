@@ -584,10 +584,11 @@ def index():
     return render("Дни", body)
 
 
-# Веса EFF. Войс в EFF не входит. Гранаты — самая «шумная» часть (их часто не успевают
-# отсканировать), поэтому их вес снижен; остальное — бой по табу.
-EFF_WEIGHTS = {"kills": 0.30, "kda": 0.30, "score": 0.25, "grenades": 0.15}
-COMBAT_KEYS = ("kills", "kda", "score")
+# Веса EFF (сумма = 1.0): очки матча на табе (захват/удержание точек, урон, саппорт) — 40%,
+# фраги — 30%, взвешенный KDA — 20%, гранаты — 10% (с мягким капом против спама/накрутки).
+EFF_WEIGHTS = {"score": 0.40, "kills": 0.30, "kda": 0.20, "grenades": 0.10}
+COMBAT_KEYS = ("score", "kills", "kda")
+GRENADE_RATE_CAP = 35.0      # свыше ~35 грен/этап (~105 за 3 этапа) спам больше не добавляет лишний EFF
 # Меньше стольких игроков сравнивать не с кем: таб (или гранаты дня) в EFF не участвует.
 MIN_COMPARE = 2
 
@@ -609,12 +610,40 @@ def percentile_ranks(values: dict[Any, float]) -> dict[Any, float]:
     return ranks
 
 
+def metric_scores(values: dict[Any, float]) -> dict[Any, float]:
+    """Гибридная оценка 0–100 внутри таба: 70% перцентиль + 30% линейное положение вокруг медианы
+    (с защитой от выбросов на 2.5× медианы). Сохраняет центр шкалы на 50,0 (лучший — 100, худший — 0),
+    убирает резкие скачки при плотных цифрах в середине таблицы и поощряет сильный отрыв лидеров."""
+    n = len(values)
+    if n < 2:
+        return {key: 50.0 for key in values}
+    items = sorted(values.values())
+    lo, hi = items[0], items[-1]
+    if hi == lo:
+        return {key: 50.0 for key in values}
+    pr = percentile_ranks(values)
+    mid = n // 2
+    med = items[mid] if n % 2 == 1 else (items[mid - 1] + items[mid]) / 2.0
+    cap_hi = min(hi, med * 2.5) if med > 0 else hi
+    if cap_hi < med:
+        cap_hi = hi
+    out: dict[Any, float] = {}
+    for key, raw_v in values.items():
+        v = min(raw_v, cap_hi)
+        if v <= med:
+            lin = 50.0 * (v - lo) / (med - lo) if med > lo else 50.0
+        else:
+            lin = 50.0 + 50.0 * (v - med) / (cap_hi - med) if cap_hi > med else 50.0
+        out[key] = 0.70 * pr[key] + 0.30 * lin
+    return out
+
+
 def tab_metrics(kills: Any, deaths: Any, assists: Any, score: Any) -> dict[str, float | None]:
-    """Показатели одной строки одного таба."""
+    """Показатели одной строки одного таба: ассист весит 0.4 килла, 0 смертей ценится выше 1 смерти."""
     k, d, a = int(kills or 0), int(deaths or 0), int(assists or 0)
     return {
         "kills": float(k),
-        "kda": ((k + a) / d) if d else float(k + a),
+        "kda": (k + 0.4 * a) / max(0.8, float(d)),
         "score": None if score is None else float(score),
     }
 
@@ -632,7 +661,7 @@ def tab_efficiency(entries: list[tuple[int, dict[str, float | None]]]) -> list[f
     for key in COMBAT_KEYS:
         values = {i: m[key] for i, (_, m) in enumerate(entries) if m.get(key) is not None}
         if len(values) >= MIN_COMPARE:
-            ranked[key] = percentile_ranks(values)
+            ranked[key] = metric_scores(values)
     result: list[float | None] = []
     for i in range(len(entries)):
         total = weight_sum = 0.0
@@ -640,53 +669,57 @@ def tab_efficiency(entries: list[tuple[int, dict[str, float | None]]]) -> list[f
             if i in ranks:
                 total += ranks[i] * EFF_WEIGHTS[key]
                 weight_sum += EFF_WEIGHTS[key]
-        result.append(total / weight_sum if weight_sum else None)
+        result.append(round(min(100.0, max(0.0, total / weight_sum)), 10) if weight_sum else None)
     return result
 
 
 def day_efficiency(tabs: list[list[tuple[int, dict[str, float | None]]]],
-                   grenades: dict[int, Any] | None = None) -> dict[int, float]:
+                   grenades: dict[int, Any] | None = None,
+                   *,
+                   expected_stages: int | None = None) -> dict[int, float]:
     """EFF каждого игрока за один день КВ, шкала 0–100.
 
     tabs — табы дня; таб — список (player_id, tab_metrics(...)) по его строкам.
     grenades — player_id → гранат за день; None / нет в словаре — не отсканировано.
-
-    Бой: каждый таб сравнивается отдельно (см. tab_efficiency), у игрока берётся среднее по
-    его табам. Гранаты: место по «гранатам на таб» среди игроков дня, у которых они есть.
-    0 гранат — это настоящий ноль, он снижает EFF. Нет данных (None, не отсканировано), либо
-    сравнивать не с кем — гранаты в EFF игрока пропускаются: он считается только по табу.
+    expected_stages — сколько этапов было в отчёте дня: если загружены не все табы дня,
+    суточные гранаты делятся на expected_stages (а не на число загруженных скринов).
     """
     combat: dict[int, list[float]] = {}
-    tab_count: dict[int, int] = {}
+    tabs_played: dict[int, int] = {}
+    loaded_tabs = 0
     for entries in tabs:
+        if entries:
+            loaded_tabs += 1
+        seen_in_tab: set[int] = set()
         for (player_id, _), value in zip(entries, tab_efficiency(entries)):
-            tab_count[int(player_id)] = tab_count.get(int(player_id), 0) + 1
+            pid = int(player_id)
+            seen_in_tab.add(pid)
             if value is not None:
-                combat.setdefault(int(player_id), []).append(value)
+                combat.setdefault(pid, []).append(value)
+        for pid in seen_in_tab:
+            tabs_played[pid] = tabs_played.get(pid, 0) + 1
+    complete_tabs = expected_stages is None or loaded_tabs >= expected_stages
     rates: dict[int, float] = {}
     for player_id, total in (grenades or {}).items():
         player_id = int(player_id)
         if player_id not in combat or total is None:
             continue
-        rates[player_id] = float(total) / tab_count[player_id]
+        denom = tabs_played[player_id] if complete_tabs else max(1, int(expected_stages or 1))
+        rates[player_id] = min(float(total) / max(1, denom), GRENADE_RATE_CAP)
     grenade_rank: dict[int, float] = {}
     if len(rates) >= MIN_COMPARE and max(rates.values()) != min(rates.values()):
-        grenade_rank = percentile_ranks(rates)
+        grenade_rank = metric_scores(rates)
     weight = EFF_WEIGHTS["grenades"]
     result: dict[int, float] = {}
     for player_id, values in combat.items():
         fight = sum(values) / len(values)
-        result[player_id] = (fight * (1 - weight) + grenade_rank[player_id] * weight
-                             if player_id in grenade_rank else fight)
+        val = (fight * (1 - weight) + grenade_rank[player_id] * weight
+               if player_id in grenade_rank else fight)
+        result[player_id] = round(min(100.0, max(0.0, val)), 10)
     return result
 
 
-def day_efficiencies(con: Any, only_dates: Any = None) -> dict[str, dict[int, float]]:
-    """EFF каждого игрока по каждому дню КВ: дата → player_id → EFF, шкала 0–100 (архивные дни не учитываются).
-
-    only_dates — набор дат, по которым считать (None — все). EFF дня считается по табам, гранаты — только если есть.
-    Игрока без таба в этот день в словаре дня нет.
-    """
+def _day_efficiencies_with_counts(con: Any, only_dates: Any = None) -> tuple[dict[str, dict[int, float]], dict[str, dict[int, int]]]:
     _ensure_archive_table(con)
     player_store.prepare_tab_filter(con)
     allowed = None if only_dates is None else {str(d) for d in only_dates}
@@ -702,6 +735,12 @@ def day_efficiencies(con: Any, only_dates: Any = None) -> dict[str, dict[int, fl
     kv_cols = {r[1] for r in con.execute("PRAGMA table_info(kv_daily_players)")}
     g_expr = (player_store.effective_grenades_sql("k.report_id", "k.row_no", "k.total_grenades")
               if "row_no" in kv_cols else "k.total_grenades")
+    rep_cols = {r[1] for r in con.execute("PRAGMA table_info(kv_daily_reports)")}
+    stage_counts: dict[str, int] = {}
+    if "stage_count" in rep_cols:
+        for r in con.execute("SELECT match_date, stage_count FROM kv_daily_reports ORDER BY id"):
+            if r["stage_count"]:
+                stage_counts[str(r["match_date"])] = int(r["stage_count"])
     totals = {(str(r["date"]), int(r["player_id"])): r["grenades"] for r in q(con, f"""
         SELECT r.match_date date, k.player_id, MAX({g_expr}) grenades
         FROM kv_daily_reports r
@@ -709,6 +748,10 @@ def day_efficiencies(con: Any, only_dates: Any = None) -> dict[str, dict[int, fl
         WHERE k.player_id IS NOT NULL AND {g_expr} IS NOT NULL
         GROUP BY r.match_date, k.player_id
     """)}
+    bound_in_scan: dict[int, set[int]] = {}
+    for row in rows:
+        if row["player_id"] is not None:
+            bound_in_scan.setdefault(int(row["scan_id"]), set()).add(int(row["player_id"]))
     tabs_by_day: dict[str, dict[int, list[tuple[int, dict[str, float | None]]]]] = {}
     grenades_by_day: dict[str, dict[int, Any]] = {}
     resolved: dict[str, int | None] = {}
@@ -716,37 +759,58 @@ def day_efficiencies(con: Any, only_dates: Any = None) -> dict[str, dict[int, fl
         date = str(row["date"])
         if allowed is not None and date not in allowed:
             continue
+        scan_id = int(row["scan_id"])
         player_id = row["player_id"]
         if player_id is None:
-            # ник в табе не привязан к игроку — узнаём по нику, как на странице дня и в составе дня
             nick = str(row["nick"] or "")
             if nick not in resolved:
                 resolved[nick] = player_store.resolve_player_id_in_connection(con, nick)
-            player_id = resolved[nick]
+            cand = resolved[nick]
+            if cand is not None and cand not in bound_in_scan.get(scan_id, set()):
+                player_id = cand
+                bound_in_scan.setdefault(scan_id, set()).add(int(cand))
         if player_id is None:
             continue
         player_id = int(player_id)
-        tabs_by_day.setdefault(date, {}).setdefault(int(row["scan_id"]), []).append(
+        tabs_by_day.setdefault(date, {}).setdefault(scan_id, []).append(
             (player_id, tab_metrics(row["kills"], row["deaths"], row["assists"], row["score"])))
         total = totals.get((date, player_id))
         if total is not None:
             grenades_by_day.setdefault(date, {})[player_id] = total
-    return {date: day_efficiency(list(tabs.values()), grenades_by_day.get(date))
-            for date, tabs in tabs_by_day.items()}
+    effs: dict[str, dict[int, float]] = {}
+    counts: dict[str, dict[int, int]] = {}
+    for date, tabs in tabs_by_day.items():
+        effs[date] = day_efficiency(
+            list(tabs.values()),
+            grenades_by_day.get(date),
+            expected_stages=stage_counts.get(date),
+        )
+        day_cnt: dict[int, int] = {}
+        for entries in tabs.values():
+            for pid in {int(p) for p, _ in entries}:
+                day_cnt[pid] = day_cnt.get(pid, 0) + 1
+        counts[date] = day_cnt
+    return effs, counts
+
+
+def day_efficiencies(con: Any, only_dates: Any = None) -> dict[str, dict[int, float]]:
+    """EFF каждого игрока по каждому дню КВ: дата → player_id → EFF, шкала 0–100 (архивные дни не учитываются)."""
+    return _day_efficiencies_with_counts(con, only_dates)[0]
 
 
 def average_player_efficiencies(con: Any, only_dates: Any = None) -> dict[int, float]:
-    """Средний EFF игрока по дням КВ (архивные дни не учитываются).
-
-    only_dates — набор дат, по которым считать среднее (например, последние N дней КВ);
-    None — за всё время. EFF каждого дня считается по табам, гранаты — только если есть.
-    """
-    samples: dict[int, list[float]] = {}
-    for by_player in day_efficiencies(con, only_dates).values():
+    """Средний EFF игрока за выбранные дни КВ, взвешенный по числу сыгранных табов (этапов)."""
+    effs, counts = _day_efficiencies_with_counts(con, only_dates)
+    weighted_sum: dict[int, float] = {}
+    weighted_cnt: dict[int, int] = {}
+    for date, by_player in effs.items():
+        day_cnt = counts.get(date, {})
         for player_id, value in by_player.items():
-            samples.setdefault(player_id, []).append(value)
-    return {player_id: round(sum(values) / len(values), 1)
-            for player_id, values in samples.items()}
+            w = max(1, int(day_cnt.get(player_id, 1)))
+            weighted_sum[player_id] = weighted_sum.get(player_id, 0.0) + value * w
+            weighted_cnt[player_id] = weighted_cnt.get(player_id, 0) + w
+    return {player_id: round(weighted_sum[player_id] / weighted_cnt[player_id], 1)
+            for player_id in weighted_sum}
 
 
 def _eff_cell(value: Any) -> str:
@@ -853,16 +917,35 @@ def player_grenade_averages(con: Any, grenades: dict[int, dict[str, Any]]) -> di
         stage_count[str(r["match_date"])] = int(r["stage_count"])         # у дня несколько отчётов — берём последний, как страница дня
     loaded: dict[str, set[tuple[str, int]]] = {}
     played: dict[tuple[int, str], set[tuple[str, int]]] = {}
-    for r in con.execute("""SELECT s.match_date date, s.id scan_id, s.stage stage, sp.player_id pid
-                            FROM scans s LEFT JOIN scan_players sp ON sp.scan_id=s.id
-                            WHERE s.match_date IS NOT NULL"""):
+    scan_rows = con.execute("""SELECT s.match_date date, s.id scan_id, s.stage stage, sp.player_id pid, sp.nick nick
+                               FROM scans s LEFT JOIN scan_players sp ON sp.scan_id=s.id
+                               WHERE s.match_date IS NOT NULL""").fetchall()
+    bound_in_scan: dict[int, set[int]] = {}
+    for r in scan_rows:
+        if r["pid"] is not None:
+            bound_in_scan.setdefault(int(r["scan_id"]), set()).add(int(r["pid"]))
+    resolved: dict[str, int | None] = {}
+    has_players = con.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='players'"
+    ).fetchone() is not None
+    for r in scan_rows:
         day = str(r["date"])
         if day not in dates:
             continue
-        key = _stage_key(r["stage"], r["scan_id"])
+        scan_id = int(r["scan_id"])
+        key = _stage_key(r["stage"], scan_id)
         loaded.setdefault(day, set()).add(key)
-        if r["pid"] is not None:
-            played.setdefault((int(r["pid"]), day), set()).add(key)
+        pid = r["pid"]
+        if pid is None and has_players and r["nick"]:
+            nick = str(r["nick"])
+            if nick not in resolved:
+                resolved[nick] = player_store.resolve_player_id_in_connection(con, nick)
+            cand = resolved[nick]
+            if cand is not None and cand not in bound_in_scan.get(scan_id, set()):
+                pid = cand
+                bound_in_scan.setdefault(scan_id, set()).add(int(cand))
+        if pid is not None:
+            played.setdefault((int(pid), day), set()).add(key)
 
     out: dict[int, dict[str, Any]] = {}
     for pid, per_day in grenades.items():
@@ -937,28 +1020,44 @@ def players():
     period = _parse_period(request.args.get("days"))
     with closing(player_store.connect(DB_PATH)) as con:
         rows = squad_roster(con)
-        available_dates = all_dates(con)                      # новые сверху, без архива
+        player_store.prepare_tab_filter(con)
+        # На странице «Игроки» Дни, Гр. ср. и EFF считаются строго по дням с загруженными табами
+        # (если в новой базе табов ещё нет совсем — показываем все дни, чтобы страница не пустовала).
+        na = player_store.not_archived
+        tab_dates = [r["match_date"] for r in q(
+            con,
+            f"SELECT DISTINCT match_date FROM kv_tab_roster WHERE {na('kv_tab_roster.match_date')} ORDER BY match_date DESC",
+        )]
+        available_dates = tab_dates if tab_dates else all_dates(con)
         dates = available_dates[:period] if period else available_dates
         date_set = set(dates)
-        # игрок × день: гранаты (максимум за день) и факт участия (отчёт или таб);
-        # в дне с табом отчёт считается только у игроков с таба
-        player_store.prepare_tab_filter(con)
         eff_g = player_store.effective_grenades_sql("k.report_id", "k.row_no", "k.total_grenades")
         attendance: dict[int, dict[str, int | None]] = {}      # None — гранаты за день не отсканированы
-        for r in q(con, f"""
-                SELECT player_id, match_date, MAX(g) grenades FROM (
-                    SELECT k.player_id player_id, r.match_date match_date, {eff_g} g
+        if tab_dates:
+            report_totals = {
+                (int(r["player_id"]), str(r["match_date"])): r["g"]
+                for r in q(con, f"""
+                    SELECT k.player_id player_id, r.match_date match_date, MAX({eff_g}) g
+                    FROM kv_daily_players k JOIN kv_daily_reports r ON r.id=k.report_id
+                    WHERE k.player_id IS NOT NULL AND {eff_g} IS NOT NULL
+                    GROUP BY k.player_id, r.match_date""")
+            }
+            for r in q(con, "SELECT match_date, player_id FROM kv_tab_roster"):
+                day = str(r["match_date"])
+                if day in date_set:
+                    pid = int(r["player_id"])
+                    val = report_totals.get((pid, day))
+                    attendance.setdefault(pid, {})[day] = None if val is None else int(val)
+        else:
+            for r in q(con, f"""
+                    SELECT k.player_id player_id, r.match_date match_date, MAX({eff_g}) grenades
                     FROM kv_daily_players k JOIN kv_daily_reports r ON r.id=k.report_id
                     WHERE k.player_id IS NOT NULL
-                      AND {player_store.played_filter('r.match_date', 'k.player_id')}
-                    UNION ALL
-                    SELECT sp.player_id, s.match_date, NULL
-                    FROM scan_players sp JOIN scans s ON s.id=sp.scan_id
-                    WHERE sp.player_id IS NOT NULL AND s.match_date IS NOT NULL)
-                GROUP BY player_id, match_date"""):
-            if r["match_date"] in date_set:
-                attendance.setdefault(int(r["player_id"]), {})[r["match_date"]] = (
-                    None if r["grenades"] is None else int(r["grenades"]))
+                      AND (k.attended=1 OR COALESCE(k.voice_seconds,0)>0 OR COALESCE({eff_g},0)>0)
+                    GROUP BY k.player_id, r.match_date"""):
+                if r["match_date"] in date_set:
+                    attendance.setdefault(int(r["player_id"]), {})[r["match_date"]] = (
+                        None if r["grenades"] is None else int(r["grenades"]))
         eff_by_player = average_player_efficiencies(con, date_set)
         grenade_avg = player_grenade_averages(con, attendance)
     view = "all" if request.args.get("view") == "all" else "squads"
@@ -990,8 +1089,8 @@ def players():
                 f"<tbody class='squad-group'><tr class='squad-title'><td colspan='4'>{squad_label(squad_id)}</td></tr>"
                 f"{''.join(player_row(r) for r in members)}</tbody>")
         ncols = 4
-    tip = ("Среднее EFF за выбранные дни КВ. Каждый таб сравнивается отдельно: место среди игроков "
-           "на этом табе по убийствам 30%, KDA 30%, счёту 25%; гранаты 15% (место по гранатам на таб). "
+    tip = ("Среднее EFF по сыгранным табам за выбранные дни КВ с табами. Внутри каждого таба: "
+           "счёт 40%, убийства 30%, взвешенный KDA 20%; гранаты 10% (до 35 грен/этап). "
            "Нет гранат — считается только по табу.")
     view_toggle = ("<span class='seg'>"
                    + ("<b>По отрядам</b>" if view == "squads" else
@@ -1277,6 +1376,13 @@ def player(player_id: int):
             return render("Нет игрока", "<p>Игрок не найден.</p>"), 404
         hist = _player_history(con, player_id)
         gear_html = _gear_chips(con, player_id)
+        eff_by_me = average_player_efficiencies(con)
+        played_for_avg = [r for r in hist["days"] if r["status"] == "played"]
+        avg_source = played_for_avg if played_for_avg else [r for r in hist["days"] if r["status"] == "report"]
+        g_avg_info = player_grenade_averages(
+            con,
+            {player_id: {r["date"]: r["total"] for r in avg_source}},
+        ).get(player_id)
     days = hist["days"]
     show_join = hist["has_join"]
     ncols = 7 + (1 if show_join else 0)
@@ -1288,21 +1394,20 @@ def player(player_id: int):
     # ── сводка: 5 плиток в один ряд ──
     totals = [int(r["total"]) for r in plays if r["total"] is not None]
     max_total = max(totals, default=0)
-    grenades = sum(totals)
     voices = [int(r["voice"]) for r in present if r["voice"] is not None]    # None = войс не просканирован, это не 0
     tab_rows = [t for r in played for t in r["tabs"]]
     kills = sum(int(t["k"] or 0) for t in tab_rows)
     deaths = sum(int(t["d"] or 0) for t in tab_rows)
-    effs = [float(r["eff"]) for r in played if r["eff"] is not None]
+    my_eff = eff_by_me.get(player_id)
     n_days = len(present) + len(absent)
 
     tiles = [
         _tile("КД", f"{kills / deaths:.2f}" if deaths else (f"{kills}" if tab_rows else "—"), "",
               "Убийства / Смерти по всем табам"),
-        _tile("Гранат за КВ", f"{grenades / len(totals):.0f}" if totals else "—", "",
-              "Среднее за день КВ по дням, где игрок играл и есть отчёт"),
-        _tile("EFF", f"{sum(effs) / len(effs):.1f}" if effs else "—", "из 100" if effs else "",
-              "Средний EFF по дням с табом (как на странице «Игроки»)"),
+        _tile("Гранат за КВ", f"{int(g_avg_info['avg'] + 0.5)}" if g_avg_info else "—", "",
+              "Среднее за полный КВ по дням с табами (единый расчёт со страницей «Игроки»)"),
+        _tile("EFF", f"{my_eff:.1f}" if my_eff is not None else "—", "из 100" if my_eff is not None else "",
+              "Средний EFF по табам (как на странице «Игроки»)"),
         _tile("Явка", f"{len(present)}", f"из {n_days} · {round(100 * len(present) / n_days)}%" if n_days else "",
               "Дни, где игрок пришёл (играл или хотя бы был на явке/в войсе), из всех дней КВ. "
               "Дни без таба и без следов игрока («Не просканирован») не считаются"),
@@ -1375,10 +1480,13 @@ def _day_data(con: Any, date: str):
                                  sp.player_id, p.canonical_nick
                                  FROM scan_players sp LEFT JOIN players p ON p.id=sp.player_id
                                  WHERE sp.scan_id=? ORDER BY sp.place""", (s["id"],))
+        bound_ids = {int(r["player_id"]) for r in s["players"] if r["player_id"] is not None}
         for r in s["players"]:
-            if r["player_id"] is None:  # подтянуть игрока по нику/алиасу
+            if r["player_id"] is None:  # подтянуть игрока по нику/алиасу, если его ещё нет в этом табе
                 m = player_store.match_player_in_connection(con, str(r["nick"]))
-                r["player_id"] = m.player_id if m else None
+                if m.player_id is not None and int(m.player_id) not in bound_ids:
+                    r["player_id"] = m.player_id
+                    bound_ids.add(int(m.player_id))
     report = one(con, """SELECT id, stage_count FROM kv_daily_reports
                          WHERE match_date=? ORDER BY id DESC LIMIT 1""", (date,))
     krows: list[dict[str, Any]] = []
@@ -1489,7 +1597,11 @@ def day(date: str):
         for scan in scans
     ]
     day_eff = {player_id: round(value, 1)
-               for player_id, value in day_efficiency(day_tabs, grenades_by_player).items()}
+               for player_id, value in day_efficiency(
+                   day_tabs,
+                   grenades_by_player,
+                   expected_stages=int(report["stage_count"]) if report and report["stage_count"] else None,
+               ).items()}
 
     has_tabs = bool(scans)
     max_stage = max((max(k["stages"], default=0) for k in krows), default=0)
@@ -1710,7 +1822,7 @@ def day(date: str):
                 "<th class='sortable hide-sm' data-sort='number'>П</th>"
                 "<th class='sortable hide-sm' data-sort='number'>Счёт</th>"
                 "<th class='sortable hide-sm' data-sort='number'>KDA</th>"
-                "<th class='sortable' data-sort='number' title='EFF дня: каждый таб сравнивается отдельно — убийства 30%, KDA 30%, счёт 25%; гранаты 15% (нет гранат — только по табу)'>EFF</th>"
+                "<th class='sortable' data-sort='number' title='EFF дня: счёт 40%, убийства 30%, взвешенный KDA 20%; гранаты 10% с капом 35/этап (нет гранат — только по табу)'>EFF</th>"
                 if has_tabs else "")
     toggle = ("<div class='seg'>" + ("<b>Всего</b>" if mode == "total" else f"<a href='{url_for('day',date=date,mode='total')}'>Всего</a>") + (f"<a href='{url_for('day',date=date,mode='stages')}'>По этапам</a>" if mode == "total" else "<b>По этапам</b>") + "</div>")
 

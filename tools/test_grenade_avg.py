@@ -151,7 +151,7 @@ class GrenadeAverageTests(unittest.TestCase):
         self.assertEqual(cells["Delta"], ("20", False))
         self.assertEqual(cells["Epsilon"], ("—", False))
         self.assertEqual(cells["Zeta"], ("0", False))
-        self.assertEqual(cells["Eta"], ("30", False))
+        self.assertEqual(cells["Eta"], ("—", False))           # день E без табов на «Игроках» не учитывается
         self.assertIn(">Гр. ср.</th>", html)
         self.assertNotIn(">Грены</th>", html)
 
@@ -164,9 +164,11 @@ class GrenadeAverageTests(unittest.TestCase):
 
     def test_period_limits_the_averaged_days(self):
         html = self.client.get("/players?days=1", base_url="http://localhost:8787").get_data(as_text=True)
-        # последний день — E: у Eta 30, у остальных за него ничего нет
+        # последний день с табами — D (день E без табов пропускается): у Zeta 0, у остальных прочерк
+        zeta = next(chunk for chunk in html.split("<tr class='player-row'>") if ">Zeta<" in chunk)
+        self.assertIn(">0</td>", zeta)
         eta = next(chunk for chunk in html.split("<tr class='player-row'>") if ">Eta<" in chunk)
-        self.assertIn(">30</td>", eta)
+        self.assertIn(">—</td>", eta)
         alpha = next(chunk for chunk in html.split("<tr class='player-row'>") if ">Alpha<" in chunk)
         self.assertIn(">—</td>", alpha)
 

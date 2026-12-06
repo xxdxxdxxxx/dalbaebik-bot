@@ -28,9 +28,7 @@ class DayEfficiencyUnitTests(unittest.TestCase):
 
     def test_weights_sum_to_one_and_grenades_weigh_less_than_before(self):
         self.assertAlmostEqual(sum(admin_ui.EFF_WEIGHTS.values()), 1.0)
-        # раньше гранаты весили 0.20 из 0.90 (≈22%); теперь заметно меньше
-        self.assertLess(admin_ui.EFF_WEIGHTS["grenades"], 0.20 / 0.90)
-        self.assertEqual(admin_ui.EFF_WEIGHTS["grenades"], 0.15)
+        self.assertEqual(admin_ui.EFF_WEIGHTS, {"score": 0.40, "kills": 0.30, "kda": 0.20, "grenades": 0.10})
 
     def test_eff_exists_with_tab_only(self):
         tab = self.tab((1, (10, 2, 5, 3000)), (2, (5, 5, 1, 1000)))
@@ -42,7 +40,7 @@ class DayEfficiencyUnitTests(unittest.TestCase):
         tab = self.tab((1, (10, 2, 5, 3000)), (2, (5, 5, 1, 1000)), (3, (7, 3, 2, 2000)))
         eff = admin_ui.day_efficiency([tab], {2: 80, 3: 10})
         self.assertEqual(round(eff[1], 1), 100.0)          # без гранат — чистый таб
-        self.assertEqual(round(eff[2], 1), 15.0)           # 0 по табу + 100 за гранаты × 0.15
+        self.assertEqual(round(eff[2], 1), 10.0)           # 0 по табу + 100 за гранаты × 0.10
         self.assertGreater(eff[3], eff[2])
 
     def test_no_players_no_eff(self):
